@@ -783,23 +783,77 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
     if (n >= 0) rootChildren.push(n);
   }
 
-  // Finalize glTF skins now that all bone nodes exist in blockToNode
+  // Finalize glTF skins now that all bone nodes exist in blockToNode.
+  // In glTF 2.0 / Three.js, SkinnedMesh applies: JointWorld * IBM * bindMatrix * v
+  // where bindMatrix = W_wrapper * W_mesh. Since NIF NiSkinData.boneList[bi] transforms
+  // mesh-local vertices directly into bone-local space (Mb_i), we MUST right-multiply:
+  //   IBM_i = Mb_i * inv(W_wrapper * W_mesh)
+  // so W_wrapper and W_mesh cancel cleanly and final vertices land at W_wrapper * (W_bone_i * Mb_i * v).
+  const parentOf = new Map();
+  for (const b of nif.blocks) {
+    if (b.children) for (const c of b.children) parentOf.set(c, b.index);
+  }
+  const mul4 = (A, B) => {
+    const C = new Array(16).fill(0);
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++)
+      for (let k = 0; k < 4; k++) C[r * 4 + c] += A[r * 4 + k] * B[k * 4 + c];
+    return C;
+  };
+  const trs4 = (rot, t, s) => [
+    rot[0] * s, rot[1] * s, rot[2] * s, t[0],
+    rot[3] * s, rot[4] * s, rot[5] * s, t[1],
+    rot[6] * s, rot[7] * s, rot[8] * s, t[2],
+    0, 0, 0, 1,
+  ];
+  const invRigidScale4 = (rot, t, s) => {
+    const is = 1 / s;
+    // R^T * (1/s), trans = -R^T * t / s
+    const r00 = rot[0] * is, r01 = rot[3] * is, r02 = rot[6] * is;
+    const r10 = rot[1] * is, r11 = rot[4] * is, r12 = rot[7] * is;
+    const r20 = rot[2] * is, r21 = rot[5] * is, r22 = rot[8] * is;
+    return [
+      r00, r01, r02, -(r00 * t[0] + r01 * t[1] + r02 * t[2]),
+      r10, r11, r12, -(r10 * t[0] + r11 * t[1] + r12 * t[2]),
+      r20, r21, r22, -(r20 * t[0] + r21 * t[1] + r22 * t[2]),
+      0, 0, 0, 1,
+    ];
+  };
+  // Wrapper is rotation -90 deg around X: R_w = [1,0,0, 0,0,1, 0,-1,0], scale = scale
+  const invWrapper = invRigidScale4([1, 0, 0, 0, 0, 1, 0, -1, 0], [0, 0, 0], scale);
+
+  const nodeToBlock = new Map();
+  for (const [bi, ni] of blockToNode.entries()) nodeToBlock.set(ni, bi);
+
+  function invWorldMesh(blockIdx) {
+    const chain = [];
+    let cur = blockIdx;
+    while (cur !== undefined && cur >= 0) { chain.unshift(cur); cur = parentOf.get(cur); }
+    let invM = invWrapper;
+    for (const id of chain) {
+      const b = nif.blocks[id];
+      if (b.translation) invM = mul4(invRigidScale4(b.rotation, b.translation, b.scale), invM);
+    }
+    return invM;
+  }
+
   for (const { nodeIdx, skinInst, skinData } of pendingSkins) {
     const joints = skinInst.bones.map((bi) => blockToNode.get(bi)).filter((x) => x !== undefined);
     if (joints.length !== skinInst.bones.length) continue;
 
+    const meshBlockIdx = nodeToBlock.get(nodeIdx);
+    const invBind = invWorldMesh(meshBlockIdx);
+
     const ibm = new Float32Array(joints.length * 16);
     for (let bi = 0; bi < joints.length; bi++) {
       const bd = skinData.boneList[bi];
-      const m = bd.rot; // row-major 3x3
-      const s = bd.scale;
-      const t = bd.trans;
-      // glTF column-major 4x4: col0=(m00,m10,m20,0), col1=(m01,m11,m21,0), col2=(m02,m12,m22,0), col3=(tx,ty,tz,1)
+      const Mb = trs4(bd.rot, bd.trans, bd.scale);
+      const M = mul4(Mb, invBind); // row-major 4x4
+      // Write column-major for glTF MAT4
       const o = bi * 16;
-      ibm[o + 0] = m[0] * s; ibm[o + 1] = m[3] * s; ibm[o + 2] = m[6] * s; ibm[o + 3] = 0;
-      ibm[o + 4] = m[1] * s; ibm[o + 5] = m[4] * s; ibm[o + 6] = m[7] * s; ibm[o + 7] = 0;
-      ibm[o + 8] = m[2] * s; ibm[o + 9] = m[5] * s; ibm[o + 10] = m[8] * s; ibm[o + 11] = 0;
-      ibm[o + 12] = t[0];    ibm[o + 13] = t[1];    ibm[o + 14] = t[2];    ibm[o + 15] = 1;
+      ibm[o + 0] = M[0];  ibm[o + 1] = M[4];  ibm[o + 2] = M[8];  ibm[o + 3] = M[12];
+      ibm[o + 4] = M[1];  ibm[o + 5] = M[5];  ibm[o + 6] = M[9];  ibm[o + 7] = M[13];
+      ibm[o + 8] = M[2];  ibm[o + 9] = M[6];  ibm[o + 10] = M[10]; ibm[o + 11] = M[14];
+      ibm[o + 12] = M[3]; ibm[o + 13] = M[7]; ibm[o + 14] = M[11]; ibm[o + 15] = M[15];
     }
 
     const ibmAcc = addAccessor(ibm, 'MAT4', 5126);
