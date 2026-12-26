@@ -1,0 +1,219 @@
+// Screen 4: Character Room — bounded 3D room with touch click-to-move, orbital camera,
+// and live equipment/inventory inspection drawer (no open world, monsters, or combat).
+import * as THREE from 'three';
+import { G } from '../game/game.js';
+import { createRoom } from '../world/room.js';
+import { Input } from '../core/input.js';
+import { FollowCamera } from '../core/camera.js';
+import { Player } from '../entities/player.js';
+import { Effects } from '../entities/effects.js';
+import { ITEMS, EQUIP_SLOTS, EQUIP_SLOT_NAMES } from '../game/data.js';
+import { itemIcon } from '../ui/icons.js';
+
+export function createRoomScreen({ engine, uiRoot, state, services, router }) {
+  let room = null;
+  let player = null;
+  let input = null;
+  let cam = null;
+  let fx = null;
+  let drawerOpen = false;
+
+  const raycaster = new THREE.Raycaster();
+  const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const hitPoint = new THREE.Vector3();
+
+  function pickFloor(clientX, clientY) {
+    const nx = (clientX / window.innerWidth) * 2 - 1;
+    const ny = -(clientY / window.innerHeight) * 2 + 1;
+    raycaster.setFromCamera(new THREE.Vector2(nx, ny), engine.camera);
+    if (!raycaster.ray.intersectPlane(groundPlane, hitPoint)) return null;
+    const limit = room.halfSize - 0.5;
+    if (Math.abs(hitPoint.x) > limit || Math.abs(hitPoint.z) > limit) return null;
+    return hitPoint.clone();
+  }
+
+  function renderHud() {
+    uiRoot.innerHTML = `
+      <div class="xc-room-hud">
+        <div class="xc-room-top">
+          <div class="xc-char-pill">
+            <div class="xc-char-pill-name">${esc(player.name)}</div>
+            <div class="xc-char-pill-meta">Nv. ${player.level} · ${esc(player.className)}</div>
+          </div>
+
+          <div class="xc-room-actions">
+            <button id="xc-btn-equip" class="xc-btn xc-btn-primary xc-btn-sm">Equipo</button>
+            <button id="xc-btn-sit" class="xc-btn xc-btn-ghost xc-btn-sm">${player.sitting ? 'Pararse' : 'Sentarse'}</button>
+            <button id="xc-btn-chars" class="xc-btn xc-btn-ghost xc-btn-sm">Personajes</button>
+          </div>
+        </div>
+
+        <div class="xc-room-tip">Tocá el piso para caminar · Arrastrá para girar cámara · Pellizcá para zoom</div>
+
+        <aside id="xc-equip-drawer" class="xc-drawer ${drawerOpen ? 'open' : ''}">
+          <div class="xc-drawer-head">
+            <h3>Equipo e Inventario</h3>
+            <button id="xc-drawer-close" class="xc-btn xc-btn-ghost xc-btn-sm">✕</button>
+          </div>
+
+          <div class="xc-drawer-section">
+            <div class="xc-drawer-label">Equipado (tocá para quitar)</div>
+            <div class="xc-equip-grid">
+              ${EQUIP_SLOTS.map((slot) => {
+                const id = player.equipment[slot];
+                const it = id ? ITEMS[id] : null;
+                return `
+                  <button class="xc-equip-slot ${it ? 'filled' : ''}" data-unequip="${slot}" title="${it ? esc(it.name) : EQUIP_SLOT_NAMES[slot]}">
+                    <span class="xc-slot-tag">${EQUIP_SLOT_NAMES[slot]}</span>
+                    ${it ? `<img class="xc-item-icon" src="${itemIcon(it.icon || id, 48)}" alt="" />` : '<span class="xc-slot-empty">—</span>'}
+                    <span class="xc-item-name">${it ? esc(it.name) : 'Vacío'}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          <div class="xc-drawer-section">
+            <div class="xc-drawer-label">Inventario (tocá para equipar)</div>
+            <div class="xc-inv-grid">
+              ${player.inventory.map((id) => {
+                const it = ITEMS[id];
+                if (!it) return '';
+                const equipped = player.equipment[it.type] === id;
+                return `
+                  <button class="xc-inv-item ${equipped ? 'equipped' : ''}" data-equip="${id}" title="${esc(it.desc || it.name)}">
+                    <img class="xc-item-icon" src="${itemIcon(it.icon || id, 48)}" alt="" />
+                    <span class="xc-item-name">${esc(it.name)}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </aside>
+      </div>
+    `;
+
+    uiRoot.querySelector('#xc-btn-equip')?.addEventListener('click', () => {
+      drawerOpen = !drawerOpen;
+      renderHud();
+    });
+    uiRoot.querySelector('#xc-drawer-close')?.addEventListener('click', () => {
+      drawerOpen = false;
+      renderHud();
+    });
+    uiRoot.querySelector('#xc-btn-sit')?.addEventListener('click', () => {
+      player.toggleSit();
+      renderHud();
+    });
+    uiRoot.querySelector('#xc-btn-chars')?.addEventListener('click', () => {
+      router.go('characters');
+    });
+
+    uiRoot.querySelectorAll('[data-equip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const itemId = btn.dataset.equip;
+        const it = ITEMS[itemId];
+        if (!it) return;
+        player.equipItem(itemId);
+        await services.api.equipItem(player.id, it.type, itemId).catch(() => {});
+        renderHud();
+      });
+    });
+
+    uiRoot.querySelectorAll('[data-unequip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const slot = btn.dataset.unequip;
+        if (!player.equipment[slot]) return;
+        player.unequipSlot(slot);
+        await services.api.equipItem(player.id, slot, null).catch(() => {});
+        renderHud();
+      });
+    });
+  }
+
+  return {
+    renders3D: true,
+
+    async mount(params = {}) {
+      const character = params.character || state.activeCharacter || state.characters[0];
+      if (!character) {
+        await router.go('characters');
+        return;
+      }
+
+      room = createRoom(engine);
+      G.world = room;
+      G.terrain = room.terrain;
+      G.colliders = room.colliders;
+      G.nav = room.nav;
+
+      fx = new Effects(engine.scene);
+      G.fx = fx;
+
+      player = new Player(character);
+      player.attach(engine.scene);
+      G.player = player;
+
+      input = new Input(engine.canvas);
+      G.input = input;
+
+      cam = new FollowCamera(engine.camera, room.terrain);
+      cam.minDist = 3.2;
+      cam.maxDist = 11.5;
+      cam.dist = 6.8;
+      cam.targetDist = 6.8;
+      cam.pitch = 0.48;
+      cam.yaw = Math.PI + 0.35;
+      cam.snap(player.pos);
+      G.cam = cam;
+
+      engine.setShadowFocus(player.pos);
+      renderHud();
+    },
+
+    update(dt) {
+      if (!player || !input || !cam) return;
+
+      // Consume floor taps/clicks for click-to-move
+      for (const c of input.consumeClicks()) {
+        if (c.button !== 0) continue;
+        const hit = pickFloor(c.x, c.y);
+        if (hit && player.moveTo(hit.x, hit.z)) {
+          fx.showClick(hit);
+        }
+      }
+
+      player.update(dt);
+      cam.update(dt, player.pos, input);
+      engine.setShadowFocus(player.pos);
+      fx.update(dt, engine.camera);
+      input.endFrame();
+    },
+
+    unmount() {
+      if (input) input.dispose();
+      if (player) player.detach(engine.scene);
+      if (fx && fx.group) engine.scene.remove(fx.group);
+      if (room) room.dispose();
+
+      G.input = null;
+      G.cam = null;
+      G.player = null;
+      G.world = null;
+      G.terrain = null;
+      G.colliders = null;
+      G.nav = null;
+      G.fx = null;
+
+      room = null;
+      player = null;
+      input = null;
+      cam = null;
+      fx = null;
+    },
+  };
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
