@@ -1,8 +1,9 @@
-// Loads real Fiesta Online / XelionCore SHN tables: ClassName, HairColorInfo, ItemInfo, ItemViewInfo.
+// Loads real Fiesta Online / XelionCore SHN tables:
+// ClassName.shn, FaceInfo.shn, HairInfo.shn, HairColorInfo.shn (+ HDetail/*.tga real RGB), ItemInfo.shn, ItemViewInfo.shn.
+import fs from 'node:fs';
 import path from 'node:path';
 import { readSHN } from './shn.js';
 
-// Official Fiesta Online equip slot labels (matches XelionCore pkg/server/world/packet_helper.go)
 export const FIESTA_EQUIP_SLOTS = {
   1: { key: 'head', label: 'Casco' },
   2: { key: 'costume_head', label: 'Casco (Costume)' },
@@ -27,29 +28,77 @@ export const FIESTA_EQUIP_SLOTS = {
   29: { key: 'acc_shield', label: 'Escudo Acc.' },
 };
 
-// Approximate RGB hex for Fiesta's HairColorInfo names (until real HairColor DDS textures are imported)
-function hairNameToHex(name = '') {
-  const n = name.toLowerCase();
-  if (n.includes('aqua') || n.includes('cyan')) return '#4fd1d9';
-  if (n.includes('deep blue') || n.includes('navy')) return '#24469c';
-  if (n.includes('blue')) return '#3b78e7';
-  if (n.includes('red violet') || n.includes('magenta')) return '#b53a86';
-  if (n.includes('violet') || n.includes('purple')) return '#7f52cc';
-  if (n.includes('pink') || n.includes('rose')) return '#f07eb2';
-  if (n.includes('crimson') || n.includes('red') || n.includes('ruby')) return '#c9303a';
-  if (n.includes('orange') || n.includes('amber')) return '#e07a2c';
-  if (n.includes('gold') || n.includes('yellow') || n.includes('blonde')) return '#ecc04e';
-  if (n.includes('green') || n.includes('emerald') || n.includes('mint')) return '#3faa66';
-  if (n.includes('brown') || n.includes('chestnut') || n.includes('choco')) return '#6e472b';
-  if (n.includes('white') || n.includes('silver') || n.includes('ivory')) return '#e4e8f0';
-  if (n.includes('gray') || n.includes('grey') || n.includes('ash')) return '#7f8796';
-  if (n.includes('black') || n.includes('dark')) return '#22242d';
-  return null;
+// Base class group for Fiesta folder resolution (Fighter/Cleric/Archer/Mage/Joker/Sentinel)
+export function getClassArchetype(classId) {
+  const id = Number(classId || 1);
+  if (id >= 1 && id <= 5) return { folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
+  if (id >= 6 && id <= 10) return { folderBase: 'Cleric', short: 'C', group: 'FC', kfmPrefix: 'Cle' };
+  if (id >= 11 && id <= 15) return { folderBase: 'Archer', short: 'A', group: 'AM', kfmPrefix: 'Arc' };
+  if (id >= 16 && id <= 20) return { folderBase: 'Mage', short: 'M', group: 'AM', kfmPrefix: 'Mag' };
+  if (id >= 21 && id <= 25) return { folderBase: 'Joker', short: 'J', group: 'FC', kfmPrefix: 'Jok' };
+  if (id >= 26 && id <= 30) return { folderBase: 'Sentinel', short: 'S', group: 'FC', kfmPrefix: 'Sen' };
+  return { folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
 }
 
-export function loadXelionCatalog(dataDir) {
+// Read real average RGB color from an uncompressed/RLE 24/32-bit TGA (reschar/HDetail/*.tga)
+function readTgaAverageHex(tgaPath) {
+  try {
+    const buf = fs.readFileSync(tgaPath);
+    if (buf.length < 18) return null;
+    const idLen = buf[0];
+    const imgType = buf[2];
+    const w = buf.readUInt16LE(12);
+    const h = buf.readUInt16LE(14);
+    const bpp = buf[16];
+    if ((imgType !== 2 && imgType !== 10) || (bpp !== 24 && bpp !== 32)) return null;
+    const bytesPerPx = bpp / 8;
+    let off = 18 + idLen;
+    let sr = 0, sg = 0, sb = 0, count = 0;
+    const total = w * h;
+
+    if (imgType === 2) {
+      for (let i = 0; i < total && off + bytesPerPx <= buf.length; i++) {
+        sb += buf[off]; sg += buf[off + 1]; sr += buf[off + 2];
+        off += bytesPerPx;
+        count++;
+      }
+    } else {
+      // RLE TGA
+      while (count < total && off < buf.length) {
+        const hdr = buf[off++];
+        const run = (hdr & 0x7f) + 1;
+        if (hdr & 0x80) {
+          const b = buf[off], g = buf[off + 1], r = buf[off + 2];
+          off += bytesPerPx;
+          sr += r * run; sg += g * run; sb += b * run;
+          count += run;
+        } else {
+          for (let k = 0; k < run && off + bytesPerPx <= buf.length; k++) {
+            sb += buf[off]; sg += buf[off + 1]; sr += buf[off + 2];
+            off += bytesPerPx;
+            count++;
+          }
+        }
+      }
+    }
+    if (!count) return null;
+    const hex = (v) => Math.max(0, Math.min(255, Math.round(v / count))).toString(16).padStart(2, '0');
+    return `#${hex(sr)}${hex(sg)}${hex(sb)}`;
+  } catch {
+    return null;
+  }
+}
+
+function cleanStr(v) {
+  const s = String(v || '').trim();
+  return !s || s === '-' || s === '0' ? null : s;
+}
+
+export function loadXelionCatalog(dataDir, clientDir) {
   const classes = new Map();
   const hairColors = new Map();
+  const hairs = new Map();
+  const faces = new Map();
   const items = new Map();
 
   try {
@@ -68,17 +117,54 @@ export function loadXelionCatalog(dataDir) {
 
   try {
     const hcFile = readSHN(path.join(dataDir, 'HairColorInfo.shn'));
+    const hdetailDir = clientDir ? path.join(clientDir, 'reschar', 'HDetail') : null;
     for (const r of hcFile.rows) {
+      const texName = cleanStr(r.ColorTextureName);
+      let hex = null;
+      if (texName && hdetailDir) {
+        const tgaPath = path.join(hdetailDir, `${texName}.tga`);
+        hex = readTgaAverageHex(tgaPath);
+      }
       hairColors.set(Number(r.ID), {
         id: Number(r.ID),
         indexName: r.IndexName || '',
         name: r.Name || `Color ${r.ID}`,
-        texture: r.ColorTextureName || '',
-        hex: hairNameToHex(r.Name),
+        texture: texName,
+        hex: hex || '#3a3540',
       });
     }
   } catch (err) {
     console.warn('[catalog] HairColorInfo.shn error:', err.message);
+  }
+
+  try {
+    const hFile = readSHN(path.join(dataDir, 'HairInfo.shn'));
+    for (const r of hFile.rows) {
+      hairs.set(Number(r.ID), {
+        id: Number(r.ID),
+        indexName: r.IndexName || '',
+        name: r.HairName || `Hair ${r.ID}`,
+        front: cleanStr(r.acModelName_Front),
+        frontTex: cleanStr(r.FrontTex),
+        bottom: cleanStr(r.acModelName_Bottom),
+        bottomTex: cleanStr(r.BottomTex),
+        top: cleanStr(r.acModelName_Top),
+        topTex: cleanStr(r.TopTex),
+        acc: cleanStr(r.acModelName_Acc),
+        accTex: cleanStr(r.Acc1Tex),
+      });
+    }
+  } catch (err) {
+    console.warn('[catalog] HairInfo.shn error:', err.message);
+  }
+
+  try {
+    const fFile = readSHN(path.join(dataDir, 'FaceInfo.shn'));
+    for (const r of fFile.rows) {
+      faces.set(Number(r.ID), r);
+    }
+  } catch (err) {
+    console.warn('[catalog] FaceInfo.shn error:', err.message);
   }
 
   try {
@@ -94,8 +180,6 @@ export function loadXelionCatalog(dataDir) {
     for (const r of itemFile.rows) {
       const id = Number(r.ID);
       const vw = viewByInx.get(r.InxName) || viewById.get(id) || null;
-      const linkFile = vw?.LinkFile && vw.LinkFile !== '-' ? vw.LinkFile : null;
-      const texFile = vw?.TextureFile && vw.TextureFile !== '-' ? vw.TextureFile : null;
       items.set(id, {
         id,
         inxName: r.InxName || '',
@@ -107,11 +191,12 @@ export function loadXelionCatalog(dataDir) {
         minAtk: Number(r.MinWC || 0),
         maxAtk: Number(r.MaxWC || 0),
         ac: Number(r.AC || 0),
-        linkFile,
-        textureFile: texFile,
-        mSetNo: vw?.MSetNo && vw.MSetNo !== '-' ? vw.MSetNo : null,
-        fSetNo: vw?.FSetNo && vw.FSetNo !== '-' ? vw.FSetNo : null,
-        iconFile: vw?.IconFile && vw.IconFile !== '-' ? vw.IconFile : null,
+        equipType: Number(vw?.EquipType || 0),
+        linkFile: cleanStr(vw?.LinkFile),
+        textureFile: cleanStr(vw?.TextureFile),
+        mSetNo: Number(vw?.MSetNo || 0),
+        fSetNo: Number(vw?.FSetNo || 0),
+        iconFile: cleanStr(vw?.IconFile),
         iconIndex: Number(vw?.IconIndex || 0),
       });
     }
@@ -119,14 +204,31 @@ export function loadXelionCatalog(dataDir) {
     console.warn('[catalog] ItemInfo/ItemViewInfo.shn error:', err.message);
   }
 
-  console.log(`[catalog] Cargado desde SHN: ${classes.size} clases, ${hairColors.size} colores de pelo, ${items.size} ítems.`);
+  console.log(`[catalog] SHN cargados: ${classes.size} clases, ${faces.size} caras, ${hairs.size} pelos, ${hairColors.size} colores, ${items.size} ítems.`);
 
   return {
     getClass(id) {
       return classes.get(Number(id)) || { id: Number(id), prefix: '', engName: `Class ${id}`, localName: `Clase ${id}` };
     },
+    getHair(id) {
+      return hairs.get(Number(id)) || null;
+    },
     getHairColor(id) {
-      return hairColors.get(Number(id)) || { id: Number(id), name: `Color #${id}`, hex: null };
+      return hairColors.get(Number(id)) || { id: Number(id), name: `Color #${id}`, texture: null, hex: '#3a3540' };
+    },
+    getFace(faceShapeId, classId, gender) {
+      const row = faces.get(Number(faceShapeId));
+      const arch = getClassArchetype(classId);
+      const gKey = gender === 0 ? 'Female' : 'Male';
+      const fm = Number(row?.[`FM_${arch.short}_${gKey}`] || 1);
+      const ft = Number(row?.[`FT_${arch.short}_${gKey}`] || 1);
+      // In Fiesta.bin: Face%03d.nif (1-indexed, fallback 001/002), {class}-{m|f}-face%03d.dds
+      return {
+        id: Number(faceShapeId),
+        name: row?.FaceName || `Face ${faceShapeId}`,
+        modelNo: Math.max(1, fm),
+        texNo: Math.max(1, ft + 1), // FaceInfo FT starts at 0.. -> face001..face030
+      };
     },
     getItem(id) {
       return items.get(Number(id)) || {
@@ -136,7 +238,10 @@ export function loadXelionCatalog(dataDir) {
         equipSlot: 0,
         twoHand: false,
         demandLv: 1,
+        mSetNo: 0,
+        fSetNo: 0,
         linkFile: null,
+        textureFile: null,
       };
     },
     listHairColors() {
