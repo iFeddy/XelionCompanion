@@ -1,4 +1,4 @@
-// Item & equipment catalog for XelionCOmpanion (pruned of monsters, NPCs, quests and combat skills).
+// Item & equipment catalog for XelionCompanion (pruned of monsters, NPCs, quests and combat skills).
 // Later this will map directly to XelionCore .shn / mirror DB item IDs.
 
 export const ITEMS = {

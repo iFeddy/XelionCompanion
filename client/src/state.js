@@ -1,4 +1,4 @@
-// Global reactive-lite application state for XelionCOmpanion
+// Global reactive-lite application state for XelionCompanion
 export const APP_VERSION = '0.1.0';
 
 export function createAppState() {

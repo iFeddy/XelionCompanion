@@ -13,37 +13,36 @@ export class Router {
     this.currentName = null;
     this.clock = new THREE.Clock();
     this._raf = null;
-    this._busy = false;
+    this._navId = 0;
   }
 
   async go(name, params = {}) {
-    if (this._busy) return;
-    this._busy = true;
-    try {
-      if (this.current) {
-        await this.current.unmount?.();
-        this.uiRoot.innerHTML = '';
-        this.current = null;
-        this.currentName = null;
-      }
+    const navId = ++this._navId;
 
-      const factory = this.screens[name];
-      if (!factory) throw new Error(`Pantalla desconocida: ${name}`);
-
-      const screen = factory({
-        engine: this.engine,
-        uiRoot: this.uiRoot,
-        state: this.state,
-        services: this.services,
-        router: this,
-      });
-
-      this.current = screen;
-      this.currentName = name;
-      await screen.mount(params);
-    } finally {
-      this._busy = false;
+    if (this.current) {
+      const prev = this.current;
+      this.current = null;
+      this.currentName = null;
+      await prev.unmount?.();
+      this.uiRoot.innerHTML = '';
     }
+
+    if (navId !== this._navId) return;
+
+    const factory = this.screens[name];
+    if (!factory) throw new Error(`Pantalla desconocida: ${name}`);
+
+    const screen = factory({
+      engine: this.engine,
+      uiRoot: this.uiRoot,
+      state: this.state,
+      services: this.services,
+      router: this,
+    });
+
+    this.current = screen;
+    this.currentName = name;
+    await screen.mount(params);
   }
 
   start() {

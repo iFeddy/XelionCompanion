@@ -8,7 +8,7 @@ export function createLoadingScreen({ uiRoot, state, services, router }) {
         <div class="xc-screen xc-loading">
           <div class="xc-card xc-loading-box">
             <div class="xc-brand-badge">XELION ONLINE</div>
-            <h1 class="xc-title">XelionCOmpanion</h1>
+            <h1 class="xc-title">XelionCompanion</h1>
             <p class="xc-subtitle">Visor 3D Interactivo · v${state.appVersion}</p>
             <div class="xc-progress-track">
               <div class="xc-progress-fill" id="xc-load-fill"></div>

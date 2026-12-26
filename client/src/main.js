@@ -1,4 +1,4 @@
-// XelionCOmpanion — entry point with a single WebGL Engine and 4-screen Router.
+// XelionCompanion — entry point with a single WebGL Engine and 4-screen Router.
 import { Engine } from './core/engine.js';
 import { Audio } from './core/audio.js';
 import { G } from './game/game.js';

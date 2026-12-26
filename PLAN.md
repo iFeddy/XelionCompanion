@@ -1,4 +1,4 @@
-# XelionCOmpanion — Plan de Arquitectura y Ejecución
+# XelionCompanion — Plan de Arquitectura y Ejecución
 
 App Android (APK distribuido fuera de Play Store) que funciona como visor/companion 3D interactivo para el servidor privado de Fiesta Online (**XelionCore**).
 

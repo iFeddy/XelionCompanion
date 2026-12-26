@@ -1,4 +1,4 @@
--- XelionCOmpanion — Esquema espejo de XelionCore (aislado de producción)
+-- XelionCompanion — Esquema espejo de XelionCore (aislado de producción)
 --
 -- Reemplazá este archivo ejecutando contra tu servidor de XelionCore:
 --   mysqldump -h <HOST_XELION> -u <USER> -p --no-data --routines --triggers <DB_XELION> > server/db/schema.sql

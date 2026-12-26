@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">XelionCOmpanion</string>
-    <string name="title_activity_main">XelionCOmpanion</string>
+    <string name="app_name">XelionCompanion</string>
+    <string name="title_activity_main">XelionCompanion</string>
     <string name="package_name">com.xeliononline.companion</string>
     <string name="custom_url_scheme">com.xeliononline.companion</string>
 </resources>

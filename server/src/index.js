@@ -1,4 +1,4 @@
-// XelionCOmpanion — Minimal REST API connected to the isolated XelionCore mirror DB.
+// XelionCompanion — Minimal REST API connected to the isolated XelionCore mirror DB.
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -89,5 +89,5 @@ app.post('/api/push/register', authMiddleware, async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[XelionCOmpanion API] Escuchando en http://0.0.0.0:${PORT}`);
+  console.log(`[XelionCompanion API] Escuchando en http://0.0.0.0:${PORT}`);
 });

@@ -1,4 +1,4 @@
-// Bounded 3D room scene for XelionCOmpanion: tiled floor, warm rug, corner pillars,
+// Bounded 3D room scene for XelionCompanion: tiled floor, warm rug, corner pillars,
 // colliders and NavGrid so the character walks smoothly with click-to-move and no open world.
 import * as THREE from 'three';
 import { Colliders, NavGrid } from './colliders.js';
