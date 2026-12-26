@@ -14,6 +14,8 @@ export const FIESTA_EQUIP_SLOTS = {
   11: { key: 'costume_left_hand', label: 'Escudo (Costume)' },
   12: { key: 'right_hand', label: 'Arma Principal' },
   13: { key: 'costume_right_hand', label: 'Arma (Costume)' },
+  15: { key: 'ring_l', label: 'Anillo Izq.' },
+  16: { key: 'ring_r', label: 'Anillo Der.' },
   17: { key: 'costume_effect', label: 'Efecto / Aura' },
   18: { key: 'hip', label: 'Cola / Cadera' },
   19: { key: 'pants', label: 'Pantalones' },
@@ -26,18 +28,33 @@ export const FIESTA_EQUIP_SLOTS = {
   27: { key: 'acc_head_a', label: 'Accesorio Cabeza' },
   28: { key: 'minimon_r', label: 'Minimon Der.' },
   29: { key: 'acc_shield', label: 'Escudo Acc.' },
+  30: { key: 'talisman', label: 'Talismán' },
+  31: { key: 'vanity_head', label: 'Gorro (Estilo)' },
+  32: { key: 'vanity_eye', label: 'Lentes (Estilo)' },
+  33: { key: 'vanity_mouth', label: 'Máscara (Estilo)' },
+  34: { key: 'vanity_back', label: 'Alas / Espalda (Estilo)' },
+  35: { key: 'vanity_body', label: 'Traje / Armadura (Estilo)' },
+  36: { key: 'vanity_pants', label: 'Pantalones (Estilo)' },
+  37: { key: 'vanity_boots', label: 'Botas (Estilo)' },
+  38: { key: 'vanity_minimon_l', label: 'Minimon (Estilo)' },
+  39: { key: 'vanity_hip', label: 'Cola (Estilo)' },
+  40: { key: 'vanity_minimon_r', label: 'Mascota (Estilo)' },
+  41: { key: 'vanity_effect', label: 'Efecto (Estilo)' },
+  42: { key: 'vanity_left_hand', label: 'Mano Izq. (Estilo)' },
+  43: { key: 'vanity_right_hand', label: 'Arma (Estilo)' },
+  44: { key: 'vanity_shield', label: 'Escudo (Estilo)' },
 };
 
 // Base class group for Fiesta folder resolution (Fighter/Cleric/Archer/Mage/Joker/Sentinel)
 export function getClassArchetype(classId) {
   const id = Number(classId || 1);
-  if (id >= 1 && id <= 5) return { folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
-  if (id >= 6 && id <= 10) return { folderBase: 'Cleric', short: 'C', group: 'FC', kfmPrefix: 'Cle' };
-  if (id >= 11 && id <= 15) return { folderBase: 'Archer', short: 'A', group: 'AM', kfmPrefix: 'Arc' };
-  if (id >= 16 && id <= 20) return { folderBase: 'Mage', short: 'M', group: 'AM', kfmPrefix: 'Mag' };
-  if (id >= 21 && id <= 25) return { folderBase: 'Joker', short: 'J', group: 'FC', kfmPrefix: 'Jok' };
-  if (id >= 26 && id <= 30) return { folderBase: 'Sentinel', short: 'S', group: 'FC', kfmPrefix: 'Sen' };
-  return { folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
+  if (id >= 1 && id <= 5) return { chrClassIdx: 0, folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
+  if (id >= 6 && id <= 10) return { chrClassIdx: 1, folderBase: 'Cleric', short: 'C', group: 'FC', kfmPrefix: 'Cle' };
+  if (id >= 11 && id <= 15) return { chrClassIdx: 2, folderBase: 'Archer', short: 'A', group: 'AM', kfmPrefix: 'Arc' };
+  if (id >= 16 && id <= 20) return { chrClassIdx: 3, folderBase: 'Mage', short: 'M', group: 'AM', kfmPrefix: 'Mag' };
+  if (id >= 21 && id <= 25) return { chrClassIdx: 4, folderBase: 'Joker', short: 'J', group: 'FC', kfmPrefix: 'Jok' };
+  if (id >= 26 && id <= 30) return { chrClassIdx: 5, folderBase: 'Sentinel', short: 'S', group: 'FC', kfmPrefix: 'Sen' };
+  return { chrClassIdx: 0, folderBase: 'Fighter', short: 'F', group: 'FC', kfmPrefix: 'Fig' };
 }
 
 // Read real average RGB color from an uncompressed/RLE 24/32-bit TGA (reschar/HDetail/*.tga)
@@ -100,6 +117,24 @@ export function loadXelionCatalog(dataDir, clientDir) {
   const hairs = new Map();
   const faces = new Map();
   const items = new Map();
+  const basicEquips = new Map();
+
+  if (clientDir) {
+    try {
+      const cbePath = path.join(clientDir, 'ressystem', 'ChrBasicEquip.shn');
+      if (fs.existsSync(cbePath)) {
+        const cbe = readSHN(cbePath);
+        for (const r of cbe.rows) {
+          basicEquips.set(Number(r.ChrClass), {
+            mSetNo: Number(r.MSetNo || 200),
+            fSetNo: Number(r.FSetNo || 200),
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[catalog] ChrBasicEquip.shn error:', err.message);
+    }
+  }
 
   try {
     const clsFile = readSHN(path.join(dataDir, 'ClassName.shn'));
@@ -192,6 +227,7 @@ export function loadXelionCatalog(dataDir, clientDir) {
         maxAtk: Number(r.MaxWC || 0),
         ac: Number(r.AC || 0),
         equipType: Number(vw?.EquipType || 0),
+        ivetIndex: Number(vw?.IVET_Index || 0),
         linkFile: cleanStr(vw?.LinkFile),
         textureFile: cleanStr(vw?.TextureFile),
         mSetNo: Number(vw?.MSetNo || 0),
@@ -216,18 +252,26 @@ export function loadXelionCatalog(dataDir, clientDir) {
     getHairColor(id) {
       return hairColors.get(Number(id)) || { id: Number(id), name: `Color #${id}`, texture: null, hex: '#3a3540' };
     },
+    getBasicSetNo(classId, gender) {
+      const arch = getClassArchetype(classId);
+      const row = basicEquips.get(arch.chrClassIdx);
+      if (row) return gender === 0 ? row.fSetNo : row.mSetNo;
+      return arch.chrClassIdx >= 4 ? 1 : 200;
+    },
     getFace(faceShapeId, classId, gender) {
+      // Exact Fiesta.bin @ 0x631050 + 0x656e20:
+      // Reads FM_{Class}_{Gender} (0 = embedded #Face in set200, >=1 = Face%03d.nif)
+      // and FT_{Class}_{Gender} directly (NO +1 offset!) -> {class}-{m|f}-face%03d.dds & EyeShape%03d.dds
       const row = faces.get(Number(faceShapeId));
       const arch = getClassArchetype(classId);
       const gKey = gender === 0 ? 'Female' : 'Male';
-      const fm = Number(row?.[`FM_${arch.short}_${gKey}`] || 1);
-      const ft = Number(row?.[`FT_${arch.short}_${gKey}`] || 1);
-      // In Fiesta.bin: Face%03d.nif (1-indexed, fallback 001/002), {class}-{m|f}-face%03d.dds
+      const fm = Number(row?.[`FM_${arch.short}_${gKey}`] ?? 0);
+      const ft = Number(row?.[`FT_${arch.short}_${gKey}`] ?? 0);
       return {
         id: Number(faceShapeId),
         name: row?.FaceName || `Face ${faceShapeId}`,
-        modelNo: Math.max(1, fm),
-        texNo: Math.max(1, ft + 1), // FaceInfo FT starts at 0.. -> face001..face030
+        modelNo: Math.max(0, fm),
+        texNo: Math.max(0, ft),
       };
     },
     getItem(id) {

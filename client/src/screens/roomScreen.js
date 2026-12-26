@@ -45,6 +45,7 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
           </div>
 
           <div class="xc-room-actions">
+            ${player.rig?.hasVanity ? `<button id="xc-btn-vanity" class="xc-btn xc-btn-ghost xc-btn-sm">${player.rig.getShowVanity() ? 'Ver sin disfraz' : 'Ver con disfraz'}</button>` : ''}
             <button id="xc-btn-equip" class="xc-btn xc-btn-primary xc-btn-sm">Equipo (${realEquips.length})</button>
             <button id="xc-btn-sit" class="xc-btn xc-btn-ghost xc-btn-sm">${player.sitting ? 'Pararse' : 'Sentarse'}</button>
             <button id="xc-btn-chars" class="xc-btn xc-btn-ghost xc-btn-sm">Personajes</button>
@@ -138,6 +139,12 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
       </div>
     `;
 
+    uiRoot.querySelector('#xc-btn-vanity')?.addEventListener('click', () => {
+      if (player.rig?.setShowVanity) {
+        player.rig.setShowVanity(!player.rig.getShowVanity());
+        renderHud();
+      }
+    });
     uiRoot.querySelector('#xc-btn-equip')?.addEventListener('click', () => {
       drawerOpen = !drawerOpen;
       renderHud();

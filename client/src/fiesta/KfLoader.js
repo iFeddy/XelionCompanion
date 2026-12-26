@@ -163,6 +163,24 @@ export function parseKfBuffer(arrayBuffer) {
         b = { ...b, value, data };
         break;
       }
+      case 'NiBoolData': {
+        const numKeys = r.u32();
+        if (numKeys > 0) {
+          r.u32(); // interpolation type
+          r.skip(numKeys * 5); // f32 time + u8 value
+        }
+        break;
+      }
+      case 'NiFloatInterpolator': {
+        const value = r.f32();
+        const data = r.i32();
+        b = { ...b, value, data };
+        break;
+      }
+      case 'NiFloatData': {
+        readFloatKeyGroup(r);
+        break;
+      }
       case 'NiTextKeyExtraData': {
         const name = r.str();
         const n = r.u32();
@@ -207,7 +225,39 @@ export function parseKfBuffer(arrayBuffer) {
   };
 }
 
-// Uniform cubic B-spline evaluation (degree 3) over compact Int16 control points
+// Exact Gamebryo NiBSplineBasis::Compute (Fiesta.bin @ 0x7efb70):
+// Clamped (open uniform) cubic B-spline over knot vector [0, 0, 0, 0, 1, 2, ..., n-3, n-3, n-3, n-3].
+// Evaluates exact Cox-de Boor degree-3 basis functions for ALL n >= 4 (including n=4, 5, 6 and boundary spans!).
+const _basisW = [0, 0, 0, 0];
+const _basisNext = [0, 0, 0, 0];
+
+function computeClampedCubicBasis(numCtrl, uNorm) {
+  const maxSpan = numCtrl - 3;
+  const uClamped = Math.max(0, Math.min(1, uNorm));
+  const u = uClamped * maxSpan;
+  const span = uClamped >= 1 ? (numCtrl - 1) : (Math.floor(u) + 3);
+  const knot = (j) => (j <= 3 ? 0 : j >= numCtrl ? maxSpan : j - 3);
+
+  _basisW[0] = 0; _basisW[1] = 0; _basisW[2] = 0; _basisW[3] = 1;
+  for (let p = 1; p <= 3; p++) {
+    for (let k = 0; k < 4; k++) {
+      const i = span - 3 + k;
+      const d1 = knot(i + p) - knot(i);
+      const d2 = knot(i + p + 1) - knot(i + 1);
+      let v = 0;
+      if (d1 > 0 && _basisW[k] !== 0) v += ((u - knot(i)) / d1) * _basisW[k];
+      if (d2 > 0 && k + 1 < 4 && _basisW[k + 1] !== 0) v += ((knot(i + p + 1) - u) / d2) * _basisW[k + 1];
+      _basisNext[k] = v;
+    }
+    _basisW[0] = _basisNext[0];
+    _basisW[1] = _basisNext[1];
+    _basisW[2] = _basisNext[2];
+    _basisW[3] = _basisNext[3];
+  }
+  return span - 3;
+}
+
+// Clamped cubic B-spline evaluation (degree 3) over compact Int16 control points (NiBSplineData @ 0x7f02f0)
 function evalCompactBSpline(compactPts, handle, numCtrl, dim, offset, halfRange, uNorm, out) {
   if (
     handle === 0xffff ||
@@ -220,24 +270,13 @@ function evalCompactBSpline(compactPts, handle, numCtrl, dim, offset, halfRange,
   ) {
     return false;
   }
-  const maxSeg = numCtrl - 3;
-  const s = Math.max(0, Math.min(maxSeg - 1e-6, uNorm * maxSeg));
-  const i0 = Math.floor(s);
-  const t = s - i0;
-  const t2 = t * t;
-  const t3 = t2 * t;
-  // Standard uniform cubic B-spline basis weights
-  const b0 = ((1 - t) * (1 - t) * (1 - t)) / 6;
-  const b1 = (3 * t3 - 6 * t2 + 4) / 6;
-  const b2 = (-3 * t3 + 3 * t2 + 3 * t + 1) / 6;
-  const b3 = t3 / 6;
-  const weights = [b0, b1, b2, b3];
-
+  const i0 = computeClampedCubicBasis(numCtrl, uNorm);
   const inv32767 = halfRange / 32767.0;
   for (let d = 0; d < dim; d++) out[d] = 0;
   for (let k = 0; k < 4; k++) {
     const base = handle + (i0 + k) * dim;
-    const wk = weights[k];
+    const wk = _basisW[k];
+    if (wk === 0) continue;
     for (let d = 0; d < dim; d++) {
       const val = compactPts[base + d] * inv32767 + offset;
       out[d] += val * wk;
@@ -289,80 +328,115 @@ const _qb = new THREE.Quaternion();
 const _eul = new THREE.Euler();
 const _tmpV = [0, 0, 0];
 const _tmpQ = [0, 0, 0, 1];
+const _tmpPos = new THREE.Vector3();
+const _tmpQuat = new THREE.Quaternion();
 
-export function applyKfPose(kf, elapsedTime, boneByName) {
+function evalTrackTransform(kf, boneName, interp, localT, uNorm, accumName, rest, outPos, outQuat) {
+  let hasPos = false;
+  let hasQuat = false;
+
+  // Gamebryo NiControllerSequence accumulation rule:
+  // accumRootName ("Bip01") stays pinned in-place at (0,0,0) while "Bip01 NonAccum" drives
+  // the real pelvis height, vertical stride drop, breathing sway, and torso yaw/tilt!
+  const isAccumRoot = boneName === accumName || boneName === 'Bip01';
+
+  if (interp.type === 'NiBSplineCompTransformInterpolator') {
+    const sd = interp.splineData >= 0 ? kf.blocks[interp.splineData] : null;
+    const bd = interp.basisData >= 0 ? kf.blocks[interp.basisData] : null;
+    const numCtrl = bd?.numControlPoints || 0;
+
+    if (isAccumRoot) {
+      outPos.set(0, 0, 0);
+      hasPos = true;
+    } else if (sd?.compactPts && numCtrl >= 4 && evalCompactBSpline(sd.compactPts, interp.transHandle, numCtrl, 3, interp.transOffset, interp.transHalfRange, uNorm, _tmpV)) {
+      outPos.set(_tmpV[0], _tmpV[1], _tmpV[2]);
+      hasPos = true;
+    } else if (!isInvalid(interp.translation[0])) {
+      outPos.set(interp.translation[0], interp.translation[1], interp.translation[2]);
+      hasPos = true;
+    }
+
+    if (sd?.compactPts && numCtrl >= 4 && evalCompactBSpline(sd.compactPts, interp.rotHandle, numCtrl, 4, interp.rotOffset, interp.rotHalfRange, uNorm, _tmpQ)) {
+      // Gamebryo NiQuaternion stores (w, x, y, z)
+      const len = Math.hypot(_tmpQ[0], _tmpQ[1], _tmpQ[2], _tmpQ[3]) || 1;
+      outQuat.set(_tmpQ[1] / len, _tmpQ[2] / len, _tmpQ[3] / len, _tmpQ[0] / len);
+      hasQuat = true;
+    } else if (!isInvalid(interp.rotation[3])) {
+      outQuat.set(interp.rotation[0], interp.rotation[1], interp.rotation[2], interp.rotation[3]).normalize();
+      hasQuat = true;
+    }
+  } else if (interp.type === 'NiTransformInterpolator') {
+    const td = interp.data >= 0 ? kf.blocks[interp.data] : null;
+
+    if (isAccumRoot) {
+      outPos.set(0, 0, 0);
+      hasPos = true;
+    } else if (td && evalVec3Keys(td.translations, localT, _tmpV)) {
+      outPos.set(_tmpV[0], _tmpV[1], _tmpV[2]);
+      hasPos = true;
+    } else if (!isInvalid(interp.translation[0])) {
+      outPos.set(interp.translation[0], interp.translation[1], interp.translation[2]);
+      hasPos = true;
+    }
+
+    const rk = td?.rotations;
+    if (rk && rk.type === 4 && rk.axes) {
+      const rx = evalFloatKeys(rk.axes[0], localT) ?? 0;
+      const ry = evalFloatKeys(rk.axes[1], localT) ?? 0;
+      const rz = evalFloatKeys(rk.axes[2], localT) ?? 0;
+      _eul.set(rx, ry, rz, 'XYZ');
+      outQuat.setFromEuler(_eul);
+      hasQuat = true;
+    } else if (rk && rk.keys?.length) {
+      const keys = rk.keys;
+      if (keys.length === 1 || localT <= keys[0].t) {
+        outQuat.set(...keys[0].q).normalize();
+      } else if (localT >= keys[keys.length - 1].t) {
+        outQuat.set(...keys[keys.length - 1].q).normalize();
+      } else {
+        for (let i = 0; i < keys.length - 1; i++) {
+          if (localT >= keys[i].t && localT <= keys[i + 1].t) {
+            const f = (localT - keys[i].t) / Math.max(1e-6, keys[i + 1].t - keys[i].t);
+            _qa.set(...keys[i].q).normalize();
+            _qb.set(...keys[i + 1].q).normalize();
+            outQuat.copy(_qa).slerp(_qb, f);
+            break;
+          }
+        }
+      }
+      hasQuat = true;
+    } else if (!isInvalid(interp.rotation[3])) {
+      outQuat.set(interp.rotation[0], interp.rotation[1], interp.rotation[2], interp.rotation[3]).normalize();
+      hasQuat = true;
+    }
+  }
+
+  if (!hasPos && rest) outPos.copy(rest.p);
+  if (!hasQuat && rest) outQuat.copy(rest.q);
+  return { hasPos: hasPos || Boolean(rest), hasQuat: hasQuat || Boolean(rest) };
+}
+
+export function applyKfPose(kf, elapsedTime, boneByName, restPose = null, blendAlpha = 1.0) {
   if (!kf || !kf.tracks.length) return;
   const dur = kf.duration || 1;
-  const localT = kf.startTime + (elapsedTime % dur);
-  const uNorm = (localT - kf.startTime) / dur;
+  const wrapped = ((elapsedTime % dur) + dur) % dur;
+  const localT = kf.startTime + wrapped;
+  const uNorm = wrapped / dur;
+  const seq = kf.blocks.find((b) => b.type === 'NiControllerSequence');
+  const accumName = seq?.accumRootName || 'Bip01';
 
   for (const { boneName, interp } of kf.tracks) {
     const bone = boneByName[boneName];
     if (!bone) continue;
-    // Skip root accumulation locomotion XY drift so character walks in place (moved by Player controller!)
-    const isRootAccum = boneName === 'Bip01' || boneName === 'Bip01 NonAccum';
+    const rest = restPose ? restPose[boneName] : null;
+    const { hasPos, hasQuat } = evalTrackTransform(kf, boneName, interp, localT, uNorm, accumName, rest, _tmpPos, _tmpQuat);
 
-    if (interp.type === 'NiBSplineCompTransformInterpolator') {
-      const sd = interp.splineData >= 0 ? kf.blocks[interp.splineData] : null;
-      const bd = interp.basisData >= 0 ? kf.blocks[interp.basisData] : null;
-      const numCtrl = bd?.numControlPoints || 0;
-
-      if (sd?.compactPts && numCtrl >= 4) {
-        if (!isRootAccum && evalCompactBSpline(sd.compactPts, interp.transHandle, numCtrl, 3, interp.transOffset, interp.transHalfRange, uNorm, _tmpV)) {
-          bone.position.set(_tmpV[0], _tmpV[1], _tmpV[2]);
-        } else if (!isRootAccum && !isInvalid(interp.translation[0])) {
-          bone.position.set(interp.translation[0], interp.translation[1], interp.translation[2]);
-        }
-
-        if (evalCompactBSpline(sd.compactPts, interp.rotHandle, numCtrl, 4, interp.rotOffset, interp.rotHalfRange, uNorm, _tmpQ)) {
-          // Gamebryo stores (w, x, y, z)
-          const len = Math.hypot(_tmpQ[0], _tmpQ[1], _tmpQ[2], _tmpQ[3]) || 1;
-          bone.quaternion.set(_tmpQ[1] / len, _tmpQ[2] / len, _tmpQ[3] / len, _tmpQ[0] / len);
-        } else if (!isInvalid(interp.rotation[3])) {
-          bone.quaternion.set(interp.rotation[0], interp.rotation[1], interp.rotation[2], interp.rotation[3]).normalize();
-        }
-      }
-      continue;
-    }
-
-    if (interp.type === 'NiTransformInterpolator') {
-      const td = interp.data >= 0 ? kf.blocks[interp.data] : null;
-
-      if (!isRootAccum) {
-        if (td && evalVec3Keys(td.translations, localT, _tmpV)) {
-          bone.position.set(_tmpV[0], _tmpV[1], _tmpV[2]);
-        } else if (!isInvalid(interp.translation[0])) {
-          bone.position.set(interp.translation[0], interp.translation[1], interp.translation[2]);
-        }
-      }
-
-      const rk = td?.rotations;
-      if (rk && rk.type === 4 && rk.axes) {
-        const rx = evalFloatKeys(rk.axes[0], localT) ?? 0;
-        const ry = evalFloatKeys(rk.axes[1], localT) ?? 0;
-        const rz = evalFloatKeys(rk.axes[2], localT) ?? 0;
-        _eul.set(rx, ry, rz, 'XYZ');
-        bone.quaternion.setFromEuler(_eul);
-      } else if (rk && rk.keys?.length) {
-        const keys = rk.keys;
-        if (keys.length === 1 || localT <= keys[0].t) {
-          bone.quaternion.set(...keys[0].q).normalize();
-        } else if (localT >= keys[keys.length - 1].t) {
-          bone.quaternion.set(...keys[keys.length - 1].q).normalize();
-        } else {
-          for (let i = 0; i < keys.length - 1; i++) {
-            if (localT >= keys[i].t && localT <= keys[i + 1].t) {
-              const f = (localT - keys[i].t) / Math.max(1e-6, keys[i + 1].t - keys[i].t);
-              _qa.set(...keys[i].q).normalize();
-              _qb.set(...keys[i + 1].q).normalize();
-              bone.quaternion.copy(_qa).slerp(_qb, f);
-              break;
-            }
-          }
-        }
-      } else if (!isInvalid(interp.rotation[3])) {
-        bone.quaternion.set(interp.rotation[0], interp.rotation[1], interp.rotation[2], interp.rotation[3]).normalize();
-      }
+    if (blendAlpha >= 0.999) {
+      if (hasPos) bone.position.copy(_tmpPos);
+      if (hasQuat) bone.quaternion.copy(_tmpQuat);
+    } else {
+      if (hasPos) bone.position.lerp(_tmpPos, blendAlpha);
+      if (hasQuat) bone.quaternion.slerp(_tmpQuat, blendAlpha);
     }
   }
 }

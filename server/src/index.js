@@ -61,14 +61,21 @@ function resolveCaseInsensitive(baseDir, relParts) {
   return { fullPath: cur, relPath: resolvedParts.join('/') };
 }
 
-// Replicate Fiesta.bin's asset path resolution (_G_ -> Common/{M|F}/{FC|AM}, _S_ -> Common/{M|F}, _C_ -> Common, else class folder)
+// Replicate Fiesta.bin's asset path resolution:
+// - resitem: Male/ or Female/ subfolder (0x9b0740 / 0x9b0750), plus root resitem/
+// - reschar: _G_ -> Common/{M|F}/{FC|AM}, _S_ -> Common/{M|F}, _C_ -> Common, else class folder
 function findClientAsset(name, ext, { charFolder, genderChar, classGroup, isItem = false }) {
   if (!name) return null;
   const baseName = /\.[a-z0-9]+$/i.test(name) ? name : `${name}.${ext}`;
+  const genderFolder = genderChar === 'F' ? 'Female' : 'Male';
   const candidates = [];
 
   if (isItem) {
+    candidates.push(['resitem', genderFolder, baseName]);
     candidates.push(['resitem', baseName]);
+    candidates.push(['reschar', charFolder, baseName]);
+    candidates.push(['reschar', 'Common', genderChar, baseName]);
+    candidates.push(['reschar', 'Common', baseName]);
   } else {
     if (/^_G_/i.test(baseName)) {
       candidates.push(['reschar', 'Common', genderChar, classGroup, baseName]);
@@ -140,17 +147,20 @@ async function hydrateCharacter(row) {
   for (const ir of itemRows) {
     const meta = catalog.getItem(ir.nItemID);
     const setNo = gender === 0 ? (meta.fSetNo || meta.mSetNo) : (meta.mSetNo || meta.fSetNo);
-    const isWeaponSlot = [10, 11, 12, 13, 29].includes(Number(ir.nStorage));
+    const slotNum = Number(ir.nStorage);
+    const isItemNifSlot = [2, 9, 10, 11, 12, 13, 18, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 38, 39, 40, 42, 43, 44].includes(slotNum);
 
     const enriched = {
       itemKey: Number(ir.nItemKey),
       itemId: Number(ir.nItemID),
       storageType: Number(ir.nStorageType),
-      slot: Number(ir.nStorage),
+      slot: slotNum,
       slotLabel: FIESTA_EQUIP_SLOTS[ir.nStorage]?.label || `Slot ${ir.nStorage}`,
       inxName: meta.inxName,
       name: meta.name,
       equipSlot: meta.equipSlot,
+      equipType: meta.equipType,
+      ivetIndex: meta.ivetIndex,
       twoHand: meta.twoHand,
       demandLv: meta.demandLv,
       minAtk: meta.minAtk,
@@ -159,9 +169,9 @@ async function hydrateCharacter(row) {
       setNo,
       setNifUrl: setNo > 0 ? findClientAsset(`set${String(setNo).padStart(3, '0')}`, 'nif', ctx) : null,
       textureFile: meta.textureFile,
-      textureUrl: meta.textureFile ? findClientAsset(meta.textureFile, 'dds', ctx) : null,
+      textureUrl: meta.textureFile ? findClientAsset(meta.textureFile, 'dds', { ...ctx, isItem: isItemNifSlot }) : null,
       linkFile: meta.linkFile,
-      linkNifUrl: meta.linkFile ? findClientAsset(meta.linkFile, 'nif', { ...ctx, isItem: isWeaponSlot || !findClientAsset(meta.linkFile, 'nif', ctx) }) : null,
+      linkNifUrl: meta.linkFile ? findClientAsset(meta.linkFile, 'nif', { ...ctx, isItem: isItemNifSlot }) : null,
       nifRef: meta.linkFile || (setNo > 0 ? `set${String(setNo).padStart(3, '0')}` : meta.textureFile) || null,
       iconFile: meta.iconFile,
       iconIndex: meta.iconIndex,
@@ -174,14 +184,22 @@ async function hydrateCharacter(row) {
     }
   }
 
-  // Resolve exact Fiesta client URLs for base body, face, hair, and standard animations
-  const faceModelName = `Face${String(faceInfo.modelNo).padStart(3, '0')}`;
-  const faceTexName = `${arch.folderBase}-${genderSuffix}-face${String(faceInfo.texNo).padStart(3, '0')}`;
+  // Exact Fiesta.bin base NIF via ChrBasicEquip.shn (set200.nif for Fighter/Cleric/Archer/Mage, set001.nif for Joker/Sentinel)
+  const basicSetNo = catalog.getBasicSetNo(classId, gender);
+  const basicSetName = `set${String(basicSetNo).padStart(3, '0')}`;
+  const baseNifUrl = findClientAsset(basicSetName, 'nif', ctx) || findClientAsset(charFolder, 'nif', ctx);
 
-  // Fallback chain for face texture (Fighter-m starts at face004 in some clients)
+  // Exact Fiesta.bin @ 0x631050 + 0x656e20 Face & EyeShape resolution
+  const faceModelName = faceInfo.modelNo > 0 ? `Face${String(faceInfo.modelNo).padStart(3, '0')}` : null;
+  const faceTexName = `${arch.folderBase}-${genderSuffix}-face${String(faceInfo.texNo).padStart(3, '0')}`;
+  const eyeTexName = `EyeShape${String(faceInfo.texNo).padStart(3, '0')}`;
+
   const faceTexUrl = findClientAsset(faceTexName, 'dds', ctx)
-    || findClientAsset(`${arch.folderBase}-${genderSuffix}-face004`, 'dds', ctx)
+    || findClientAsset(`${arch.folderBase}-${genderSuffix}-face000`, 'dds', ctx)
     || findClientAsset(`${arch.folderBase}-${genderSuffix}-face001`, 'dds', ctx);
+  const eyeTexUrl = findClientAsset(eyeTexName, 'dds', ctx)
+    || findClientAsset('EyeShape001', 'dds', ctx)
+    || findClientAsset('EyeShape000', 'dds', ctx);
 
   const hairParts = [];
   if (hairInfo) {
@@ -193,14 +211,24 @@ async function hydrateCharacter(row) {
     ]) {
       const mName = hairInfo[modelField];
       if (!mName) continue;
+      const isSkinned = /_S$/i.test(mName);
       const nifUrl = findClientAsset(mName, 'nif', ctx);
       const texUrl = hairInfo[texField] ? findClientAsset(hairInfo[texField], 'dds', ctx) : null;
-      if (nifUrl) hairParts.push({ part: partKey, model: mName, nifUrl, texUrl });
+      if (nifUrl || isSkinned) {
+        hairParts.push({ part: partKey, model: mName, isSkinned, nifUrl, texUrl });
+      }
     }
   }
 
-  // Check if character has a two-hand or one-hand weapon for official .kf idle/run selection
-  const mainWeapon = fiestaEquips[13] || fiestaEquips[12];
+  // Exact XelionCore visual priority (packet_helper.go WriteBasicCharInfo / ZonePlayer.WriteEquipment):
+  // Vanity/Overlay slots (31..44) take priority over classic costume slots (8, 9, 11, 13, 18, 20, 22, 24, 26, 27).
+  const pickSlot = (...slots) => {
+    for (const s of slots) if (fiestaEquips[s]) return fiestaEquips[s];
+    return null;
+  };
+
+  const mainWeapon = pickSlot(43, 13, 12);
+  const offWeapon = pickSlot(44, 42, 29, 11, 10);
   const stance = mainWeapon ? (mainWeapon.twoHand ? 'Two' : 'One') : 'Non';
   const kfmBase = `${arch.kfmPrefix}-${genderSuffix}`;
   const findKf = (...names) => {
@@ -211,17 +239,63 @@ async function hydrateCharacter(row) {
     return null;
   };
 
+  const classicBodyEq = pickSlot(8, 7);
+  const classicLegsEq = pickSlot(20, 19);
+  const classicBootsEq = pickSlot(22, 21);
+
+  const vanityBodyEq = pickSlot(35, 8, 7);
+  const vanityLegsEq = pickSlot(36, 20, 19);
+  const vanityBootsEq = pickSlot(37, 22, 21);
+
+  const buildOutfitLayer = (bodyEq, legsEq, bootsEq) => {
+    // IVET_Index === 15 (e.g. COS_Nightmare01_P, set018.nif): full-body costume suit replaces Body + Leg + Shoes!
+    const isFullSuit = Boolean(bodyEq && bodyEq.ivetIndex === 15 && bodyEq.setNifUrl);
+    if (isFullSuit) {
+      return {
+        isFullSuit: true,
+        body: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
+        legs: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
+        boots: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
+      };
+    }
+    return {
+      isFullSuit: false,
+      body: { setNifUrl: bodyEq?.setNifUrl || null, texUrl: bodyEq?.textureUrl || null },
+      legs: { setNifUrl: legsEq?.setNifUrl || null, texUrl: legsEq?.textureUrl || null },
+      boots: { setNifUrl: bootsEq?.setNifUrl || null, texUrl: bootsEq?.textureUrl || null },
+    };
+  };
+
+  const accOf = (eq) => (eq?.linkNifUrl ? {
+    name: eq.name,
+    nifUrl: eq.linkNifUrl,
+    texUrl: eq.textureUrl || null,
+    ivetIndex: eq.ivetIndex || 0,
+  } : null);
+
+  const vanityOutfit = buildOutfitLayer(vanityBodyEq, vanityLegsEq, vanityBootsEq);
+  const classicOutfit = buildOutfitLayer(classicBodyEq, classicLegsEq, classicBootsEq);
+
+  const accessories = {
+    hat: accOf(pickSlot(31, 27, 2)),
+    eye: accOf(pickSlot(32, 26)),
+    mouth: accOf(pickSlot(33, 24)),
+    back: accOf(pickSlot(34, 9)),
+    tail: accOf(pickSlot(39, 18)),
+  };
+
   const fiestaRender = {
     charFolder,
     genderChar,
     classGroup: arch.group,
-    baseNifUrl: findClientAsset(charFolder, 'nif', ctx),
+    basicSetNo,
+    baseNifUrl,
     face: {
       modelNo: faceInfo.modelNo,
       texNo: faceInfo.texNo,
-      nifUrl: findClientAsset(faceModelName, 'nif', ctx) || findClientAsset('Face001', 'nif', ctx),
+      nifUrl: faceModelName ? findClientAsset(faceModelName, 'nif', ctx) : null,
       texUrl: faceTexUrl,
-      eyeTexUrl: findClientAsset('EyeShape001', 'dds', ctx),
+      eyeTexUrl,
     },
     hair: {
       id: Number(row.nHairType ?? 0),
@@ -232,29 +306,24 @@ async function hydrateCharacter(row) {
       detailTgaUrl: hairCol.texture ? findClientAsset(hairCol.texture, 'tga', { ...ctx, charFolder: 'HDetail' }) : null,
       parts: hairParts,
     },
-    body: {
-      setNifUrl: fiestaEquips[8]?.setNifUrl || fiestaEquips[7]?.setNifUrl || null,
-      texUrl: fiestaEquips[8]?.textureUrl || fiestaEquips[7]?.textureUrl || findClientAsset('Body', 'dds', ctx),
-    },
-    legs: {
-      setNifUrl: fiestaEquips[20]?.setNifUrl || fiestaEquips[19]?.setNifUrl || null,
-      texUrl: fiestaEquips[20]?.textureUrl || fiestaEquips[19]?.textureUrl || findClientAsset('Legs', 'dds', ctx),
-    },
-    boots: {
-      setNifUrl: fiestaEquips[22]?.setNifUrl || fiestaEquips[21]?.setNifUrl || null,
-      texUrl: fiestaEquips[22]?.textureUrl
-        || fiestaEquips[21]?.textureUrl
-        || findClientAsset('Shoes', 'dds', ctx)
-        || findClientAsset('Bushoes', 'dds', ctx)
-        || findClientAsset('Body', 'dds', ctx),
-    },
+    // Default outfit layer = exact 1:1 XelionCore visual equipment (including Vanity/Overlay slots 31..44)
+    body: vanityOutfit.body,
+    legs: vanityOutfit.legs,
+    boots: vanityOutfit.boots,
+    vanityOutfit,
+    classicOutfit,
+    accessories,
+    hasVanity: Boolean(
+      fiestaEquips[31] || fiestaEquips[32] || fiestaEquips[33] || fiestaEquips[34]
+      || fiestaEquips[35] || fiestaEquips[36] || fiestaEquips[37] || fiestaEquips[39],
+    ),
     rightHand: mainWeapon?.linkNifUrl || null,
-    leftHand: (fiestaEquips[11] || fiestaEquips[10])?.linkNifUrl || null,
+    leftHand: offWeapon?.linkNifUrl || null,
     anims: {
       idle: findKf(`${kfmBase}_Bip01_NorStd_${stance}`, `${kfmBase}_Bip01_NorStd_One`, `${kfmBase}_Bip01_NorStd_Non`),
       run: findKf(`${kfmBase}_Bip01_Run_${stance}`, `${kfmBase}_Bip01_Run_Non`, `${kfmBase}_Bip01_Run_One`),
       walk: findKf(`${kfmBase}_Bip01_Walk_${stance}`, `${kfmBase}_Bip01_Walk_One`, `${kfmBase}_Bip01_Walk_Non`),
-      sit: findKf(`${kfmBase}_Bip01_Sit`, `${kfmBase}_Bip01_Rest_Start`),
+      sit: findKf(`${kfmBase}_Bip01_Emotion_ActSitKeep`, `${kfmBase}_Bip01_Emotion_ActSit`, `${kfmBase}_Bip01_Sit`),
     },
   };
 

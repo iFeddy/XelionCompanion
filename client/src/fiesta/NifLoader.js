@@ -324,14 +324,94 @@ export function parseNifBuffer(arrayBuffer) {
         }
         break;
       }
-      case 'NiAmbientLight':
-      case 'NiDirectionalLight': {
+      case 'NiCamera': {
         const av = readNiAVObject(r);
-        r.refs();
-        r.skip(40);
+        r.skip(2 + 24 + 1 + 20 + 4); // flags, 6x frustum, ortho, 4x viewport + lodAdjust, scene ref
+        r.refs(); // screenPolygons
+        r.refs(); // screenTextures
         b = { ...b, ...av };
         break;
       }
+      case 'NiPalette': {
+        const hasAlpha = r.bool();
+        const numEntries = r.u32();
+        const entries = r.sub(numEntries * 4);
+        b = { ...b, hasAlpha, numEntries, entries };
+        break;
+      }
+      case 'NiTextureEffect': {
+        const av = readNiAVObject(r);
+        r.bool(); // switchState (NiDynamicEffect)
+        r.refs(); // affectedNodes
+        r.skip(36 + 12 + 16); // modelProjMat, modelProjTrans, filter, clamp, texType, coordGen
+        const sourceTexture = r.i32();
+        r.skip(1 + 16); // clippingPlane, plane (vec3 + f32)
+        b = { ...b, ...av, sourceTexture };
+        break;
+      }
+      case 'NiAmbientLight':
+      case 'NiDirectionalLight': {
+        const av = readNiAVObject(r);
+        r.bool(); // switchState (NiDynamicEffect)
+        r.refs(); // affectedNodes
+        r.skip(40); // dimmer + ambient + diffuse + specular
+        b = { ...b, ...av };
+        break;
+      }
+      case 'NiPointLight': {
+        const av = readNiAVObject(r);
+        r.bool();
+        r.refs();
+        r.skip(40 + 12); // NiLight + const/lin/quad attenuation
+        b = { ...b, ...av };
+        break;
+      }
+      case 'NiSpotLight': {
+        const av = readNiAVObject(r);
+        r.bool();
+        r.refs();
+        r.skip(40 + 12 + 12); // NiPointLight + outerSpotAngle, innerSpotAngle, exponent
+        b = { ...b, ...av };
+        break;
+      }
+      case 'NiTransformInterpolator': {
+        const translation = r.vec3();
+        const w = r.f32(), x = r.f32(), y = r.f32(), z = r.f32();
+        const scale = r.f32();
+        const data = r.i32();
+        b = { ...b, translation, rotation: [x, y, z, w], scale, data };
+        break;
+      }
+      case 'NiTransformData': {
+        const skipFloatGrp = () => {
+          const n = r.u32();
+          if (!n) return;
+          const t = r.u32();
+          r.skip(n * (t === 2 ? 16 : t === 3 ? 20 : 8));
+        };
+        const rn = r.u32();
+        if (rn > 0) {
+          const rt = r.u32();
+          if (rt === 4) { skipFloatGrp(); skipFloatGrp(); skipFloatGrp(); }
+          else r.skip(rn * (rt === 3 ? 32 : 20));
+        }
+        const tn = r.u32();
+        if (tn > 0) {
+          const tt = r.u32();
+          r.skip(tn * (tt === 2 ? 40 : tt === 3 ? 28 : 16));
+        }
+        skipFloatGrp();
+        break;
+      }
+      case 'NiFloatExtraData':
+        b = { ...b, name: r.str(), value: r.f32() };
+        break;
+      case 'NiIntegerExtraData':
+        b = { ...b, name: r.str(), value: r.i32() };
+        break;
+      case 'NiBooleanExtraData':
+        b = { ...b, name: r.str(), value: r.bool() };
+        break;
       default:
         throw new Error(`Unsupported NIF block "${type}" at #${i}`);
     }
@@ -391,7 +471,14 @@ export function fetchNif(url) {
  * @param {boolean}  [opts.onlyLod0=true] - skip LOD1 / LOD2 subtrees
  * @param {string}   [opts.onlyPart=null] - if set ('body'|'leg'|'shoes'), only instantiate that LOD0 part mesh
  */
-export async function buildNifObject(nif, { resolveTexUrl = null, externalBones = null, onlyLod0 = true, onlyPart = null } = {}) {
+export async function buildNifObject(nif, {
+  resolveTexUrl = null,
+  externalBones = null,
+  onlyLod0 = true,
+  onlyPart = null,
+  skipEmbeddedHead = false,
+  keepEmbeddedNames = null,
+} = {}) {
   const root = new THREE.Group();
   const boneByName = {};
   const meshes = [];
@@ -399,6 +486,7 @@ export async function buildNifObject(nif, { resolveTexUrl = null, externalBones 
   const texLoads = [];
 
   const embeddedTexCache = new Map();
+  const keepSet = keepEmbeddedNames ? new Set(keepEmbeddedNames.map((s) => s.toLowerCase())) : null;
 
   function buildNode(blockIdx, parentObj, partHint = '') {
     if (blockIdx < 0 || blockIdx >= nif.blocks.length) return null;
@@ -406,10 +494,19 @@ export async function buildNifObject(nif, { resolveTexUrl = null, externalBones 
     if (!b || !b.translation) return null;
     const name = b.name || '';
 
-    // Skip invisible 3DS Max bone visualization helpers, weapon trail planes, and LOD1/LOD2
+    // Skip invisible 3DS Max bone visualization helpers, weapon trail planes, cameras/lights, and LOD1/LOD2
+    if (b.type === 'NiCamera' || b.type === 'NiPointLight' || b.type === 'NiDirectionalLight' || b.type === 'NiAmbientLight' || b.type === 'NiSpotLight' || b.type === 'NiTextureEffect') return null;
     if ((b.type === 'NiTriShape' || b.type === 'NiTriStrips') && /^(Biped Object|Bone)/i.test(name)) return null;
     if (b.type === 'NiNode' && /^AfterImg/i.test(name)) return null;
     if (onlyLod0 && b.type === 'NiNode' && /^LOD[12]$/i.test(name)) return null;
+
+    // In set200.nif (ChrBasicEquip), embedded #Face, #Hair*, and root EyeShape are hidden unless explicitly kept!
+    if (skipEmbeddedHead && b.type === 'NiNode' && (/^#(Face|Hair)/i.test(name) || name === 'EyeShape')) {
+      if (!keepSet || !keepSet.has(name.toLowerCase())) return null;
+    }
+
+    // Inside embedded #Face or #Hair nodes, keep only LOD00 (_00) child mesh when multiple LODs sit side by side
+    if (onlyLod0 && b.type === 'NiNode' && /_(01|02|S01|S02)\s*$/i.test(name)) return null;
 
     const nextHint = /^(Body|Leg|Shoes|EyeShape|Face)/i.test(name) ? name.toLowerCase() : partHint;
     if (onlyPart && b.type === 'NiNode' && /^(Body|Leg|Shoes)$/i.test(name) && name.toLowerCase() !== onlyPart) {
@@ -433,7 +530,7 @@ export async function buildNifObject(nif, { resolveTexUrl = null, externalBones 
       let srcTex = null;
       let diffuse = [1, 1, 1];
       let alpha = 1;
-      let hasAlphaProp = false;
+      let alphaProp = null;
       for (const pi of b.properties || []) {
         const prop = nif.blocks[pi];
         if (!prop) continue;
@@ -443,37 +540,41 @@ export async function buildNifObject(nif, { resolveTexUrl = null, externalBones 
           diffuse = prop.diffuse;
           alpha = prop.alpha;
         } else if (prop.type === 'NiAlphaProperty') {
-          hasAlphaProp = true;
+          alphaProp = prop;
         }
       }
+
+      const alphaBlend = alphaProp ? (alphaProp.flags & 1) !== 0 : false;
+      const alphaTestEnabled = alphaProp ? (alphaProp.flags & 0x200) !== 0 : false;
+      const alphaThresh = alphaProp ? Math.max(0.05, alphaProp.threshold / 255) : 0;
+      const isEyeOverlay = nextHint === 'eyeshape';
 
       const mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(diffuse[0], diffuse[1], diffuse[2]),
         roughness: 0.78,
         metalness: 0.08,
         side: THREE.DoubleSide,
-        transparent: alpha < 0.99,
+        transparent: alpha < 0.99 || isEyeOverlay || (alphaBlend && !alphaTestEnabled),
         opacity: alpha,
-        ...(hasAlphaProp ? { alphaTest: 0.35 } : {}),
+        ...(alphaTestEnabled || (alphaProp && !isEyeOverlay) ? { alphaTest: alphaThresh || 0.15 } : {}),
+        ...(isEyeOverlay ? { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, depthWrite: false } : {}),
       });
 
       const texFileName = srcTex?.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
       mat.name = texFileName || nextHint || name;
 
-      // Load embedded NiPixelData or external .dds texture
-      if (srcTex && !srcTex.useExternal && srcTex.pixelData >= 0) {
+      // External override URL takes priority over embedded NiPixelData (e.g. FaceTexture, EyeShape, Costume DDS)
+      const overrideUrl = resolveTexUrl ? resolveTexUrl(texFileName, nextHint, srcTex?.useExternal ?? true) : null;
+      if (overrideUrl) {
+        texLoads.push(loadDdsTexture(overrideUrl).then((tex) => {
+          if (tex) { mat.map = tex; mat.needsUpdate = true; }
+        }));
+      } else if (srcTex && !srcTex.useExternal && srcTex.pixelData >= 0) {
         if (!embeddedTexCache.has(srcTex.pixelData)) {
           embeddedTexCache.set(srcTex.pixelData, decodeNiPixelData(nif.blocks[srcTex.pixelData]));
         }
         const tex = embeddedTexCache.get(srcTex.pixelData);
         if (tex) { mat.map = tex; mat.needsUpdate = true; }
-      } else if (texFileName && resolveTexUrl) {
-        const url = resolveTexUrl(texFileName, nextHint);
-        if (url) {
-          texLoads.push(loadDdsTexture(url).then((tex) => {
-            if (tex) { mat.map = tex; mat.needsUpdate = true; }
-          }));
-        }
       }
 
       if (b.skin >= 0) {

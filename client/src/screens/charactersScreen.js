@@ -127,6 +127,7 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
     f.root.position.set(0, 0, 0);
     root.add(f.root);
     activeHero = f;
+    renderUI();
   }
 
   function renderUI() {
@@ -152,7 +153,10 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
                 <div class="xc-char-name">${esc(current.name)}</div>
                 <div class="xc-char-meta">Nv. ${current.level} · ${esc(current.className || 'Fighter')} · ${current.gender === 0 ? 'Mujer' : 'Hombre'}${current.map ? ` · ${esc(current.map)}` : ''}</div>
               </div>
-              <button id="xc-enter-btn" class="xc-btn xc-btn-primary">Entrar</button>
+              <div style="display:flex;gap:8px;align-items:center;">
+                ${activeHero?.rig?.hasVanity ? `<button id="xc-char-vanity" class="xc-btn xc-btn-ghost xc-btn-sm">${activeHero.rig.getShowVanity() ? 'Sin disfraz' : 'Con disfraz'}</button>` : ''}
+                <button id="xc-enter-btn" class="xc-btn xc-btn-primary">Entrar</button>
+              </div>
             </div>
           ` : `
             <div class="xc-selected-info">
@@ -233,6 +237,13 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
         showCharacter3D(state.characters[selectedIndex]);
         renderUI();
       });
+    });
+
+    uiRoot.querySelector('#xc-char-vanity')?.addEventListener('click', () => {
+      if (activeHero?.rig?.setShowVanity) {
+        activeHero.rig.setShowVanity(!activeHero.rig.getShowVanity());
+        renderUI();
+      }
     });
 
     uiRoot.querySelector('#xc-enter-btn')?.addEventListener('click', () => {

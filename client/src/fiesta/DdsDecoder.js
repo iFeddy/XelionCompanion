@@ -179,6 +179,37 @@ export function decodeNiPixelData(pd) {
 }
 
 const texCache = new Map();
+const mod2xCache = new Map();
+
+/**
+ * Exact DirectX 9 D3DTOP_MODULATE2X hair detail color blend (Fiesta.bin FxSkinningHairDetailMap):
+ *   out_sRGB = clamp(base_sRGB * detail_sRGB * 2.0, 0, 255)
+ * Uses sRGB byte math directly (identical to D3D9 fixed-function / HLSL Texture2D * DetailTex * 2).
+ */
+export function createModulate2xTexture(srcTex, hexColor) {
+  if (!srcTex || !hexColor || !srcTex.image?.data) return srcTex;
+  const clean = hexColor.replace(/^#/, '');
+  if (clean.length !== 6) return srcTex;
+  const key = `${srcTex.uuid}:${clean}`;
+  if (mod2xCache.has(key)) return mod2xCache.get(key);
+
+  const dr = (parseInt(clean.slice(0, 2), 16) / 255) * 2.0;
+  const dg = (parseInt(clean.slice(2, 4), 16) / 255) * 2.0;
+  const db = (parseInt(clean.slice(4, 6), 16) / 255) * 2.0;
+
+  const { data: src, width, height } = srcTex.image;
+  const dst = new Uint8Array(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    dst[i] = Math.min(255, Math.round(src[i] * dr));
+    dst[i + 1] = Math.min(255, Math.round(src[i + 1] * dg));
+    dst[i + 2] = Math.min(255, Math.round(src[i + 2] * db));
+    dst[i + 3] = src[i + 3];
+  }
+
+  const out = makeDataTexture(dst, width, height);
+  mod2xCache.set(key, out);
+  return out;
+}
 
 export function loadDdsTexture(url) {
   if (!url) return Promise.resolve(null);
