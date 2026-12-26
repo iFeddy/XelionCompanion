@@ -1,8 +1,6 @@
-// Base 3D asset preloader + hook for future remote manifest.json caching (GLBs converted from .nif/.shn).
-import { preloadPlayerModel, preloadSuit } from '../entities/playerModel.js';
-import { preloadDualBlades } from '../entities/weapons.js';
+// Base asset preloader (zero offline GLB converters: Fiesta .nif/.dds/.kf load natively on demand!).
+import { preloadPlayerModel } from '../entities/playerModel.js';
 import { preloadMocap } from '../entities/mocap.js';
-import { preloadFiestaAvatar } from '../entities/fiestaAvatar.js';
 
 let loaded = false;
 
@@ -13,24 +11,14 @@ export const assetManager = {
       return;
     }
 
-    const tasks = [
-      { pct: 35, label: 'Cargando modelos reales de Fiesta Online…', fn: () => preloadFiestaAvatar() },
-      { pct: 60, label: 'Cargando modelo alternativo…', fn: () => preloadPlayerModel() },
-      { pct: 80, label: 'Cargando animaciones…', fn: () => preloadMocap() },
-      { pct: 95, label: 'Cargando equipamiento 3D…', fn: () => preloadDualBlades() },
-    ];
-
-    for (const t of tasks) {
-      onProgress(t.pct, t.label);
-      try {
-        await t.fn();
-      } catch (err) {
-        console.warn(`[assetManager] Fallback en "${t.label}":`, err);
-      }
-    }
+    onProgress(55, 'Preparando motor Gamebryo NIF/DDS/KF…');
+    try {
+      // Keep fallback rig ready only in case a character has no fiestaRender metadata
+      await Promise.all([preloadPlayerModel().catch(() => {}), preloadMocap().catch(() => {})]);
+    } catch { /* ignore */ }
 
     loaded = true;
-    onProgress(100, 'Assets listos');
+    onProgress(100, 'Motor listo');
   },
 
   // Future: compare remote manifest.json hashes against CacheStorage / Capacitor Filesystem

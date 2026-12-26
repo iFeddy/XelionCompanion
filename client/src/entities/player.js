@@ -2,7 +2,7 @@
 // Stripped of all combat, skills, monsters, NPCs, loot, quests and open-world portals.
 import * as THREE from 'three';
 import { createFighter } from './fighter.js';
-import { fiestaAvatarReady, createFiestaAvatar } from './fiestaAvatar.js';
+import { buildFiestaCharacter } from '../fiesta/FiestaCharacterBuilder.js';
 import { dualBladesReady, attachDualBlades, bladeTime, buildBattleAxe } from './weapons.js';
 import { mocapReady, getMocap } from './mocap.js';
 import { applyOutfit } from './outfit.js';
@@ -17,11 +17,9 @@ const ACCEL = 28;
 const BRAKE = 24;
 
 export class Player {
-  constructor(character = {}, apiBaseUrl = 'http://localhost:3001') {
+  constructor(character = {}, prebuiltAvatar = null) {
     const look = character.look || {};
-    const f = fiestaAvatarReady()
-      ? createFiestaAvatar(character, apiBaseUrl)
-      : createFighter(tintOf(look));
+    const f = prebuiltAvatar || createFighter(tintOf(look));
     this.rig = f.rig;
     this.anim = f.anim;
     this.root = f.root;
@@ -60,6 +58,18 @@ export class Player {
 
     this.applyOutfit();
     this.applyWeaponLook();
+  }
+
+  static async create(character = {}, apiBaseUrl = 'http://localhost:3001') {
+    let avatar = null;
+    if (character?.fiestaRender?.baseNifUrl) {
+      try {
+        avatar = await buildFiestaCharacter(character, apiBaseUrl);
+      } catch (err) {
+        console.warn('[Player.create] Native Fiesta avatar failed, falling back:', err);
+      }
+    }
+    return new Player(character, avatar);
   }
 
   attach(scene) {

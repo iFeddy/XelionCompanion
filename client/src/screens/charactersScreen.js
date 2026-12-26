@@ -2,7 +2,7 @@
 // live appearance/equipment preview, and character creation modal.
 import * as THREE from 'three';
 import { createFighter } from '../entities/fighter.js';
-import { fiestaAvatarReady, createFiestaAvatar } from '../entities/fiestaAvatar.js';
+import { buildFiestaCharacter } from '../fiesta/FiestaCharacterBuilder.js';
 import { applyOutfit } from '../entities/outfit.js';
 import { dualBladesReady, attachDualBlades, buildBattleAxe } from '../entities/weapons.js';
 import { mocapReady, getMocap } from '../entities/mocap.js';
@@ -81,21 +81,30 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
     engine.camera.lookAt(0, 0.95, 0);
   }
 
-  function showCharacter3D(character) {
+  let loadToken = 0;
+
+  async function showCharacter3D(character) {
+    const token = ++loadToken;
     if (activeHero) {
       root.remove(activeHero.root);
       activeHero = null;
     }
     if (!character) return;
 
-    const f = fiestaAvatarReady()
-      ? createFiestaAvatar(character, state.apiBaseUrl)
-      : createFighter(tintOf(character.look));
-    if (!f.rig.isFiesta) {
+    let f = null;
+    if (character.fiestaRender?.baseNifUrl) {
+      try {
+        f = await buildFiestaCharacter(character, state.apiBaseUrl);
+      } catch (err) {
+        console.warn('[charactersScreen] Native Fiesta build failed, falling back:', err);
+      }
+    }
+    if (disposed || token !== loadToken) return;
+
+    if (!f) {
+      f = createFighter(tintOf(character.look));
       if (mocapReady() && f.rig.legGeo) f.anim.useMocap(getMocap());
       applyOutfit(f.rig, character.equipment || {}, tintOf(character.look));
-
-      // Attach equipped weapon preview
       const wId = character.equipment?.weapon;
       const it = wId ? ITEMS[wId] : null;
       if (f.rig.sword) f.rig.sword.visible = false;
