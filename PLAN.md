@@ -49,22 +49,22 @@ XelionCompanion/
 
 ## Orden de Ejecución y Roadmap
 
-### Fase 1 — Inicialización y Poda (completar primero)
+### Fase 1 — Inicialización y Poda
 - [x] Crear estructura raíz (`server/db/`, `tools/`, `.gitignore`, `PLAN.md`) e inicializar Git.
-- [ ] Clonar `NoahWiedemer/roumen-online` en `client/` y eliminar `client/.git`.
-- [ ] Podar assets pesados (`public/art`, `public/music`, modelos de monstruos/bosses/mundo) y módulos de mundo abierto, combate, NPCs, misiones y dev viewers.
-- [ ] Instalar dependencias npm + Capacitor (`@capacitor/core`, `@capacitor/cli`, `@capacitor/android`).
+- [x] Clonar `NoahWiedemer/roumen-online` en `client/` y eliminar `client/.git`.
+- [x] Podar assets pesados (`public/art`, `public/music`, modelos de monstruos/bosses/mundo) y módulos de mundo abierto, combate, NPCs, misiones y dev viewers.
+- [x] Instalar dependencias npm + Capacitor (`@capacitor/core`, `@capacitor/cli`, `@capacitor/android`).
 
 ### Fase 2 — Adaptación 3D y Router de 4 Pantallas
-- [ ] Crear `client/src/world/room.js` (habitación 3D acotada compatible con `FollowCamera`, `Player` y `NavGrid`).
-- [ ] Adaptar `colliders.js`, `engine.js` (sombras optimizadas para Android), `input.js` (gestos táctiles: tap, drag 1 dedo, pinch 2 dedos), `data.js` y `player.js` (sin combate).
-- [ ] Implementar `router.js`, `state.js`, capa `services/` (`apiClient`, `assetManager`, `updater`, `pushService`) y las 4 pantallas (`loading`, `login`, `characters`, `room`).
-- [ ] Compilar con `npm run build` y generar `client/android/` con `npx cap add android && npx cap sync android`.
+- [x] Crear `client/src/world/room.js` (habitación 3D acotada compatible con `FollowCamera`, `Player` y `NavGrid`).
+- [x] Adaptar `colliders.js`, `engine.js` (sombras optimizadas para Android), `input.js` (gestos táctiles: tap, drag 1 dedo, pinch 2 dedos), `data.js` y `player.js` (sin combate).
+- [x] Implementar `router.js`, `state.js`, capa `services/` (`apiClient`, `assetManager`, `updater`, `pushService`) y las 4 pantallas (`loading`, `login`, `characters`, `room`).
+- [x] Compilar con `npm run build` y generar `client/android/` con `npx cap add android && npx cap sync android`.
 
 ### Fase 3 — Backend Espejo (`server/`) y Herramientas (`tools/`)
-- [ ] Crear API REST mínima en `server/` con endpoints `/api/health`, `/api/auth/login`, `/api/characters` y `/api/characters/:id/equipment`.
+- [x] Crear esqueleto de API REST mínima en `server/` con endpoints `/api/health`, `/api/auth/login`, `/api/characters`, `/api/characters/:id/equipment` y `/api/push/register`.
 - [ ] Exportar esquema desde XelionCore con `mysqldump --no-data` hacia `server/db/schema.sql` y levantar BD espejo aislada.
-- [ ] Cambiar `USE_MOCK = false` en `client/src/services/apiClient.js`.
+- [ ] Mapear consultas SQL reales en `server/src/index.js` y cambiar `USE_MOCK = false` en `client/src/services/apiClient.js`.
 
 ### Fase 4 — Funcionalidades Obligatorias para Distribución Android (APK fuera de Play Store)
 1. **Firebase Cloud Messaging (FCM)**:

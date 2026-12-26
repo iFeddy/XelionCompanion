@@ -1,0 +1,8 @@
+-- XelionCOmpanion — Esquema espejo de XelionCore (aislado de producción)
+--
+-- Reemplazá este archivo ejecutando contra tu servidor de XelionCore:
+--   mysqldump -h <HOST_XELION> -u <USER> -p --no-data --routines --triggers <DB_XELION> > server/db/schema.sql
+--
+-- Luego importalo en tu MySQL/MariaDB local de pruebas:
+--   mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS xelion_mirror;"
+--   mysql -u root -p xelion_mirror < server/db/schema.sql

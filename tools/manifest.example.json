@@ -1,0 +1,12 @@
+{
+  "version": "2026.12.26-1",
+  "baseUrl": "https://tu-servidor.com/assets/",
+  "assets": [
+    {
+      "id": "player_base",
+      "path": "models/player.glb",
+      "sha256": "",
+      "size": 0
+    }
+  ]
+}
