@@ -123,6 +123,8 @@ async function hydrateCharacter(row) {
       maxAtk: meta.maxAtk,
       ac: meta.ac,
       nifRef: meta.linkFile || meta.mSetNo || meta.textureFile || null,
+      linkFile: meta.linkFile || null,
+      textureFile: meta.textureFile || null,
       iconFile: meta.iconFile,
       iconIndex: meta.iconIndex,
     };
@@ -186,9 +188,23 @@ app.get('/api/texture/:folder/:file', (req, res) => {
     return res.send(texPngCache.get(key));
   }
   try {
-    const dir = path.join(CLIENT_DIR, 'reschar', folder);
-    const full = findFileCaseInsensitive(dir, file.endsWith('.dds') || file.endsWith('.DDS') ? file : `${file}.dds`)
-      || findFileCaseInsensitive(path.join(CLIENT_DIR, 'reschar', 'Common'), file.endsWith('.dds') || file.endsWith('.DDS') ? file : `${file}.dds`);
+    const fileName = /\.(dds)$/i.test(file) ? file : `${file}.dds`;
+    const searchDirs = [
+      path.join(CLIENT_DIR, 'reschar', folder),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'M', 'FC'),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'M', 'AM'),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'M'),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'F', 'FC'),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'F', 'AM'),
+      path.join(CLIENT_DIR, 'reschar', 'Common', 'F'),
+      path.join(CLIENT_DIR, 'reschar', 'Common'),
+      path.join(CLIENT_DIR, 'resitem'),
+    ];
+    let full = null;
+    for (const d of searchDirs) {
+      full = findFileCaseInsensitive(d, fileName);
+      if (full) break;
+    }
     if (!full) return res.status(404).end();
     const dds = decodeDDS(fs.readFileSync(full));
     const png = encodePNG(dds.width, dds.height, dds.rgba);

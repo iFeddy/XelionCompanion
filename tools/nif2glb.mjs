@@ -748,9 +748,23 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
       }
     }
 
-    // Children (for NiLODNode take only LOD 0 = highest detail!)
+    // Children (for NiLODNode pick the closest/highest-detail LOD where range starts at 0)
     if (b.children && b.children.length) {
-      const childIds = b.type === 'NiLODNode' ? b.children.slice(0, 1) : b.children;
+      let childIds = b.children;
+      if (b.type === 'NiLODNode') {
+        let bestIdx = b.children.length - 1;
+        const lodData = b.lodLevelData >= 0 ? nif.blocks[b.lodLevelData] : null;
+        if (lodData && lodData.levels && lodData.levels.length === b.children.length) {
+          let minNear = Infinity;
+          for (let k = 0; k < lodData.levels.length; k++) {
+            if (lodData.levels[k][0] < minNear) {
+              minNear = lodData.levels[k][0];
+              bestIdx = k;
+            }
+          }
+        }
+        childIds = [b.children[bestIdx]];
+      }
       const kids = [];
       for (const ci of childIds) {
         const cn = buildNode(ci);

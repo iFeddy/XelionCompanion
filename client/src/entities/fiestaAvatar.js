@@ -48,6 +48,15 @@ function applyRemoteTexture(mesh, url) {
   });
 }
 
+// Extract the inner NIF "Scene Root" (scale=1, identity rot) out of our glTF wrapper node
+function extractNifSceneRoot(gltfScene) {
+  const cloned = gltfScene.clone(true);
+  const wrapper = cloned.children[0];
+  const nifRoot = wrapper?.children[0] || wrapper || cloned;
+  nifRoot.removeFromParent();
+  return nifRoot;
+}
+
 class Bip01Animator {
   constructor(bones) {
     this.bones = bones;
@@ -83,13 +92,12 @@ class Bip01Animator {
     const spd = this.speed;
     if (spd > 0.05) this.phase += dt * (4.5 + spd * 5.0);
 
-    const breathe = Math.sin(this.t * 2.2) * 0.025;
+    const breathe = Math.sin(this.t * 2.2) * 0.02;
     const walkSin = Math.sin(this.phase) * spd;
     const walkCos = Math.cos(this.phase) * spd;
 
-    // Subtle idle breathing & walk cycle on Bip01 bones
     this._rot('spine', 0, 0, breathe + this.sit * 0.15);
-    this._rot('head', 0, Math.sin(this.t * 0.9) * 0.04, -breathe * 0.5);
+    this._rot('head', 0, Math.sin(this.t * 0.9) * 0.03, -breathe * 0.5);
 
     this._rot('thighL', 0, 0, walkSin * 0.65 - this.sit * 1.15);
     this._rot('thighR', 0, 0, -walkSin * 0.65 - this.sit * 1.15);
@@ -100,7 +108,7 @@ class Bip01Animator {
     this._rot('armR', 0, 0, walkSin * 0.35);
 
     if (this.bones.pelvis && this.rest.pelvis) {
-      const bob = Math.abs(Math.sin(this.phase)) * spd * 1.4 - this.sit * 14.0;
+      const bob = Math.abs(Math.sin(this.phase)) * spd * 1.2 - this.sit * 14.0;
       this.bones.pelvis.position.copy(this.rest.pelvis.p);
       this.bones.pelvis.position.z += bob;
     }
@@ -116,7 +124,12 @@ export function createFiestaAvatar(character = {}, apiBaseUrl = 'http://localhos
   const bodyClone = SkeletonUtils.clone(cache.body);
   root.add(bodyClone);
 
-  // Collect Bip01 bones and swap Body/Legs/Shoes textures from XelionOnline/reschar/Fighter-m/
+  // Pick real equipped textures from XelionCore DB (Costume overrides base Armor/Pants/Boots just like Fiesta.bin)
+  const eq = character.fiestaEquips || {};
+  const bodyTex = eq[8]?.textureFile || eq[7]?.textureFile || 'Body.DDS';
+  const legsTex = eq[20]?.textureFile || eq[19]?.textureFile || 'ChainPants.DDS';
+  const bootsTex = eq[22]?.textureFile || eq[21]?.textureFile || 'ChainBoots.DDS';
+
   const boneByName = {};
   bodyClone.traverse((o) => {
     if (o.name) boneByName[o.name] = o;
@@ -125,52 +138,69 @@ export function createFiestaAvatar(character = {}, apiBaseUrl = 'http://localhos
       o.receiveShadow = true;
       const mName = (o.material?.name || o.name || '').toLowerCase();
       if (mName.includes('body')) {
-        const bodyTex = character.fiestaEquips?.[7]?.inxName === 'BoneAttackArmor' ? 'ChainArmor.DDS' : 'Body.DDS';
-        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/${bodyTex}`);
+        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/${encodeURIComponent(bodyTex)}`);
       } else if (mName.includes('legs')) {
-        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/ChainPants.DDS`);
+        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/${encodeURIComponent(legsTex)}`);
       } else if (mName.includes('shoes')) {
-        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/ChainBoots.DDS`);
+        applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/${encodeURIComponent(bootsTex)}`);
       }
     }
   });
 
-  // Attach Face + Hair directly onto Bip01 Head (compensating wrapper scale since child inherits bone scale)
+  // Compute bind world matrices inside the NIF root (before glTF wrapper) so we can orient Face/Hair upright
+  bodyClone.updateMatrixWorld(true);
+  const nifSceneRoot = bodyClone.children[0]?.children[0]; // "Scene Root" inside Fighter-m.glb
   const headBone = boneByName['Bip01 Head'];
-  if (headBone) {
-    const attachHeadPart = (tpl, tintHex = null) => {
+
+  if (headBone && nifSceneRoot) {
+    // Invert Bip01 Head's bind rotation relative to NIF Scene Root so world-up Face & Hair sit upright and face front (-Y in NIF = +Z in glTF)
+    const rootQuat = new THREE.Quaternion();
+    const headQuat = new THREE.Quaternion();
+    nifSceneRoot.getWorldQuaternion(rootQuat);
+    headBone.getWorldQuaternion(headQuat);
+    const headInRootQuat = rootQuat.clone().invert().multiply(headQuat);
+
+    const headAnchor = new THREE.Group();
+    headAnchor.name = 'HeadAnchor';
+    // Position along Bip01 Head bone (+X is up toward HeadNub at +6.63) so face neck meets body collar
+    headAnchor.position.set(3.8, 0.2, 0);
+    headAnchor.quaternion.copy(headInRootQuat).invert();
+    headBone.add(headAnchor);
+
+    const attachHeadPart = (tpl, tintHex = null, isFace = false) => {
       if (!tpl) return;
-      const part = tpl.clone(true);
-      // Wrapper inside tpl already has scale=0.025 & rotation -90deg X; invert so it matches bone's NIF space!
-      const inner = part.children[0] || part;
-      inner.traverse((o) => {
+      const nifPart = extractNifSceneRoot(tpl);
+      nifPart.traverse((o) => {
         if (o.isMesh) {
           o.castShadow = true;
+          if (isFace && (o.material?.name || '').toLowerCase().includes('face')) {
+            const faceNum = String(Math.max(4, Math.min(30, (character.faceShape || 5)))).padStart(3, '0');
+            applyRemoteTexture(o, `${apiBaseUrl}/api/texture/Fighter-m/Fighter-m-face${faceNum}.dds`);
+          }
           if (tintHex && o.material) {
             o.material = o.material.clone();
             o.material.color = new THREE.Color(tintHex);
           }
         }
       });
-      headBone.add(inner);
+      headAnchor.add(nifPart);
     };
-    attachHeadPart(cache.face);
-    attachHeadPart(cache.hairFront, character.look?.hair || null);
-    attachHeadPart(cache.hairTop, character.look?.hair || null);
+
+    attachHeadPart(cache.face, null, true);
+    attachHeadPart(cache.hairFront, character.look?.hair || null, false);
+    attachHeadPart(cache.hairTop, character.look?.hair || null, false);
   }
 
-  // Attach GiantSword onto RightHand dummy if character has a weapon equipped
+  // Attach GiantSword (in NIF units, scale=1) directly to RightHand dummy
   const rightHand = boneByName['RightHand'] || boneByName['Bip01 R Hand'];
-  const hasWeapon = Boolean(character.fiestaEquips?.[12] || character.fiestaEquips?.[13] || character.equipment?.weapon);
+  const hasWeapon = Boolean(eq[12] || eq[13] || character.equipment?.weapon);
   if (rightHand && cache.weapon && hasWeapon) {
-    const wClone = cache.weapon.clone(true);
-    const inner = wClone.children[0] || wClone;
-    inner.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-    rightHand.add(inner);
+    const swordRoot = extractNifSceneRoot(cache.weapon);
+    swordRoot.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+    rightHand.add(swordRoot);
   }
 
-  // Ground the character cleanly at Y = 0 and face +Z
-  bodyClone.rotation.y = Math.PI;
+  // Ground the character cleanly at Y = 0 (Fighter-m already faces +Z after nif2glb's -90° X transform!)
   root.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(bodyClone);
   if (Number.isFinite(box.min.y)) {

@@ -319,7 +319,6 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
 
     update(dt) {
       if (activeHero) {
-        if (!dragging) rotY += dt * 0.25;
         activeHero.root.rotation.y = rotY;
         activeHero.anim.speed = 0;
         activeHero.anim.update(dt, null);
