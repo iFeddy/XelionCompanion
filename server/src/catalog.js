@@ -118,11 +118,23 @@ export function loadXelionCatalog(dataDir, clientDir) {
   const faces = new Map();
   const items = new Map();
   const basicEquips = new Map();
+  const ivetTypes = new Map();
+  const viewDummies = new Map();
+
+  const resolveShnPath = (fileName) => {
+    const p1 = path.join(dataDir, fileName);
+    if (fs.existsSync(p1)) return p1;
+    if (clientDir) {
+      const p2 = path.join(clientDir, 'ressystem', fileName);
+      if (fs.existsSync(p2)) return p2;
+    }
+    return null;
+  };
 
   if (clientDir) {
     try {
-      const cbePath = path.join(clientDir, 'ressystem', 'ChrBasicEquip.shn');
-      if (fs.existsSync(cbePath)) {
+      const cbePath = resolveShnPath('ChrBasicEquip.shn');
+      if (cbePath) {
         const cbe = readSHN(cbePath);
         for (const r of cbe.rows) {
           basicEquips.set(Number(r.ChrClass), {
@@ -134,6 +146,68 @@ export function loadXelionCatalog(dataDir, clientDir) {
     } catch (err) {
       console.warn('[catalog] ChrBasicEquip.shn error:', err.message);
     }
+  }
+
+  try {
+    const ivetPath = resolveShnPath('ItemViewEquipTypeInfo.shn');
+    if (ivetPath) {
+      const ivetFile = readSHN(ivetPath);
+      for (const r of ivetFile.rows) {
+        const idx = Number(r.IVET_Index || 0);
+        const rawState = r.HairVisibleState;
+        const mask = typeof rawState === 'number'
+          ? (rawState & 0xff)
+          : (typeof rawState === 'string' && rawState.length > 0 ? (rawState.charCodeAt(0) & 0xff) : 0);
+        const hideHairParts = [];
+        if (mask & 0x80) hideHairParts.push('top');
+        if (mask & 0x40) hideHairParts.push('front');
+        if (mask & 0x30) hideHairParts.push('bottom');
+        if (mask & 0x0c) hideHairParts.push('acc');
+        ivetTypes.set(idx, {
+          ivetIndex: idx,
+          cosArmor: Boolean(r.CosArmor),
+          cosPants: Boolean(r.CosPants),
+          cosBoots: Boolean(r.CosBoots),
+          hairMask: mask,
+          hideHairParts,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[catalog] ItemViewEquipTypeInfo.shn error:', err.message);
+  }
+
+  try {
+    const ivdPath = resolveShnPath('ItemViewDummy.shn');
+    if (ivdPath) {
+      const ivdFile = readSHN(ivdPath);
+      const DUMMY_BONE_MAP = {
+        1: 'HairLink',
+        3: 'Back',
+        4: 'Eye',
+        5: 'Mouth',
+        6: 'Chest',
+        10: 'Tail',
+        29: 'World_Cos',
+      };
+      for (const r of ivdFile.rows) {
+        const key = String(r.InxName || '').trim().toLowerCase();
+        const nif = cleanStr(r.Nif);
+        if (!key || !nif) continue;
+        const dt = Number(r.DummyType || 0);
+        const entry = {
+          isMale: Number(r.IsMale || 0),
+          dummyType: dt,
+          boneName: DUMMY_BONE_MAP[dt] || null,
+          nif,
+          tex: cleanStr(r.ArmorTexture),
+        };
+        if (!viewDummies.has(key)) viewDummies.set(key, []);
+        viewDummies.get(key).push(entry);
+      }
+    }
+  } catch (err) {
+    console.warn('[catalog] ItemViewDummy.shn error:', err.message);
   }
 
   try {
@@ -257,6 +331,24 @@ export function loadXelionCatalog(dataDir, clientDir) {
       const row = basicEquips.get(arch.chrClassIdx);
       if (row) return gender === 0 ? row.fSetNo : row.mSetNo;
       return arch.chrClassIdx >= 4 ? 1 : 200;
+    },
+    getIvetInfo(ivetIndex) {
+      return ivetTypes.get(Number(ivetIndex || 0)) || {
+        ivetIndex: Number(ivetIndex || 0),
+        cosArmor: false,
+        cosPants: false,
+        cosBoots: false,
+        hairMask: 0,
+        hideHairParts: [],
+      };
+    },
+    getDummyAttachments(inxName, gender) {
+      const key = String(inxName || '').trim().toLowerCase();
+      const list = viewDummies.get(key);
+      if (!list || !list.length) return [];
+      const wantMale = gender === 0 ? 0 : 1;
+      const exact = list.filter((e) => e.isMale === wantMale);
+      return exact.length > 0 ? exact : list;
     },
     getFace(faceShapeId, classId, gender) {
       // Exact Fiesta.bin @ 0x631050 + 0x656e20:

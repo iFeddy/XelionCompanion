@@ -341,7 +341,7 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
       if (activeHero) {
         activeHero.root.rotation.y = rotY;
         activeHero.anim.speed = 0;
-        activeHero.anim.update(dt, null);
+        activeHero.anim.update(dt, engine.camera);
       }
     },
 

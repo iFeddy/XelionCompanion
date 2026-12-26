@@ -9,39 +9,143 @@ import { fetchKf, applyKfPose } from './KfLoader.js';
 const FIESTA_SCALE = 0.028; // ~1.45m tall Fiesta character in Y-up meters
 
 class FiestaKfAnimator {
-  constructor(boneByName, clips = {}) {
+  constructor(boneByName, clips = {}, { eyeBlinkObjs = [], extraUpdaters = [] } = {}) {
     this.boneByName = boneByName;
-    this.clips = clips; // { idle, walk, run, sit }
+    this.clips = clips;
+    this.eyeBlinkObjs = eyeBlinkObjs;
+    this.extraUpdaters = extraUpdaters;
     this.speed = 0;
     this.groundSpeed = 0;
     this.moveDir = 1;
     this.sitTarget = 0;
     this.sit = 0;
     this.jumpT = 0;
+    this.airborne = false;
+    this.jumpPhase = null; // 'start' | 'air' | 'land' | null
+    this.isRunJump = false;
     this.activeKey = null;
     this.clipTime = 0;
     this.crossfadeLeft = 0;
+
+    // Natural Fiesta eye-blink state: EyeShape stays hidden (open eyes!) and flashes 0.12s every ~3.6-4.8s
+    this.blinkCountdown = 2.8;
+    this.blinkHold = 0;
+    this.blinkCycle = 0;
+
     this._rest = {};
     for (const [name, b] of Object.entries(boneByName)) {
       this._rest[name] = { p: b.position.clone(), q: b.quaternion.clone() };
     }
   }
 
-  update(dt) {
+  triggerJump(isRunning = false) {
+    this.isRunJump = Boolean(isRunning);
+    this.airborne = true;
+    this.jumpPhase = 'start';
+    // Force clean restart even if re-jumping right out of landing
+    this.activeKey = null;
+  }
+
+  triggerLand(isRunning = false) {
+    this.airborne = false;
+    this.isRunJump = Boolean(isRunning);
+    if (this.clips.jumpStandLand || this.clips.jumpRunLand) {
+      this.jumpPhase = 'land';
+      this.activeKey = null;
+    } else {
+      this.jumpPhase = null;
+    }
+  }
+
+  update(dt, camera = null) {
     this.sit += (this.sitTarget - this.sit) * Math.min(1, dt * 8);
 
+    // 1. Eye blink update (EyeShape visible ONLY during 0.12s blink pulse)
+    if (this.eyeBlinkObjs.length > 0) {
+      if (dt > 0) {
+        if (this.blinkHold > 0) {
+          this.blinkHold -= dt;
+          if (this.blinkHold <= 0) {
+            for (const o of this.eyeBlinkObjs) o.visible = false;
+          }
+        } else {
+          this.blinkCountdown -= dt;
+          if (this.blinkCountdown <= 0) {
+            this.blinkHold = 0.12;
+            this.blinkCycle = (this.blinkCycle + 1) % 5;
+            this.blinkCountdown = 3.2 + this.blinkCycle * 0.45;
+            for (const o of this.eyeBlinkObjs) o.visible = true;
+          }
+        }
+      } else {
+        for (const o of this.eyeBlinkObjs) o.visible = false;
+      }
+    }
+
+    // 2. Tick attached NIF controllers & VFX particle emitters (Minimon, Fire Crystal, etc.)
+    if (dt > 0 && this.extraUpdaters.length > 0) {
+      for (let i = 0; i < this.extraUpdaters.length; i++) {
+        this.extraUpdaters[i](dt, camera);
+      }
+    }
+
+    // 3. Select active .kf sequence (Jump state machine takes priority over ground locomotion)
     let nextKey = 'idle';
     let timeScale = 1.0;
+    let loopClip = true;
 
-    if (this.speed > 0.45 && this.clips.run) {
-      nextKey = 'run';
-      timeScale = Math.max(0.85, Math.min(1.25, (this.groundSpeed || 4.8) / 4.8));
-    } else if (this.speed > 0.08 && (this.clips.walk || this.clips.run)) {
-      nextKey = this.clips.walk ? 'walk' : 'run';
-      timeScale = Math.max(0.8, Math.min(1.25, (this.groundSpeed || 2.2) / 2.2));
-    } else if (this.sit > 0.5 && this.clips.sit) {
-      nextKey = 'sit';
-      timeScale = 1.0;
+    if (this.jumpPhase === 'start') {
+      const startKey = (this.isRunJump && this.clips.jumpRunStart) ? 'jumpRunStart' : 'jumpStandStart';
+      const startClip = this.clips[startKey] || this.clips.jumpAir;
+      if (startClip && this.clips[startKey]) {
+        nextKey = startKey;
+        timeScale = startKey === 'jumpStandStart' ? 1.35 : 1.15;
+        loopClip = false;
+        if (this.activeKey === startKey && this.clipTime >= startClip.duration * 0.85) {
+          this.jumpPhase = this.airborne ? 'air' : null;
+        }
+      } else {
+        this.jumpPhase = this.airborne ? 'air' : null;
+      }
+    }
+
+    if (this.jumpPhase === 'air') {
+      if (!this.airborne) {
+        this.triggerLand(this.speed > 0.25);
+      } else if (this.clips.jumpAir) {
+        nextKey = 'jumpAir';
+        timeScale = 1.0;
+        loopClip = true;
+      }
+    }
+
+    if (this.jumpPhase === 'land') {
+      const landKey = (this.isRunJump && this.clips.jumpRunLand) ? 'jumpRunLand' : 'jumpStandLand';
+      const landClip = this.clips[landKey] || this.clips.jumpStandLand;
+      if (landClip) {
+        nextKey = landKey;
+        timeScale = 1.0;
+        loopClip = false;
+        const cancelEarly = this.speed > 0.35 && this.clipTime >= landClip.duration * 0.55;
+        if (this.activeKey === nextKey && (this.clipTime >= landClip.duration || cancelEarly)) {
+          this.jumpPhase = null;
+        }
+      } else {
+        this.jumpPhase = null;
+      }
+    }
+
+    if (!this.jumpPhase) {
+      if (this.speed > 0.45 && this.clips.run) {
+        nextKey = 'run';
+        timeScale = Math.max(0.85, Math.min(1.25, (this.groundSpeed || 4.8) / 4.8));
+      } else if (this.speed > 0.08 && (this.clips.walk || this.clips.run)) {
+        nextKey = this.clips.walk ? 'walk' : 'run';
+        timeScale = Math.max(0.8, Math.min(1.25, (this.groundSpeed || 2.2) / 2.2));
+      } else if (this.sit > 0.5 && this.clips.sit) {
+        nextKey = 'sit';
+        timeScale = 1.0;
+      }
     }
 
     const clip = this.clips[nextKey] || this.clips.idle || null;
@@ -51,7 +155,7 @@ class FiestaKfAnimator {
       const wasActive = this.activeKey !== null;
       this.activeKey = nextKey;
       this.clipTime = 0;
-      this.crossfadeLeft = wasActive ? 0.14 : 0;
+      this.crossfadeLeft = wasActive ? (this.jumpPhase ? 0.08 : 0.14) : 0;
     } else {
       // Monotonic phase advance — NEVER multiply total elapsed time by varying timeScale!
       this.clipTime += dt * timeScale;
@@ -60,10 +164,10 @@ class FiestaKfAnimator {
     let blendAlpha = 1.0;
     if (this.crossfadeLeft > 0 && dt > 0) {
       this.crossfadeLeft = Math.max(0, this.crossfadeLeft - dt);
-      blendAlpha = Math.min(1, dt * 16);
+      blendAlpha = Math.min(1, dt * (this.jumpPhase ? 22 : 16));
     }
 
-    applyKfPose(clip, this.clipTime, this.boneByName, this._rest, blendAlpha);
+    applyKfPose(clip, this.clipTime, this.boneByName, this._rest, blendAlpha, loopClip);
   }
 }
 
@@ -83,17 +187,15 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
   const useEmbeddedFace = (fr.face?.modelNo ?? 0) === 0 || !fr.face?.nifUrl;
   if (useEmbeddedFace) keepEmbeddedNames.push('#Face', 'EyeShape');
 
-  const embeddedHairModels = new Set();
+  const embeddedHairPartByModel = new Map();
   for (const hp of fr.hair?.parts || []) {
     if (hp.isSkinned && !hp.nifUrl) {
       keepEmbeddedNames.push(`#${hp.model}`);
-      embeddedHairModels.add(hp.model.toLowerCase());
+      embeddedHairPartByModel.set(hp.model.toLowerCase(), hp.part);
     }
   }
 
   // 1. Load & instantiate official base NIF from ChrBasicEquip.shn (set200.nif / set001.nif)
-  // Contains exact Bip01 skeleton, FaceLink, HairLink, Eye, Mouth, Back, Tail, RightHand, LeftHand,
-  // and embedded starter Body_set200.dds / Leg_set200.dds / Shoes_set200.dds!
   const baseNif = await fetchNif(fullUrl(fr.baseNifUrl));
   if (!baseNif) return null;
 
@@ -103,13 +205,23 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     resolveTexUrl: (texFileName, part, useExternal) => {
       if (part === 'eyeshape' || /eyeshape/i.test(texFileName)) return fullUrl(fr.face?.eyeTexUrl);
       if (/^face/i.test(part)) return fullUrl(fr.face?.texUrl);
-      // Keep embedded NiPixelData (Shoes_set200.dds, Leg_set200.dds, Body_set200.dds) unless external!
       if (!useExternal) return null;
       return defaultTexResolver(texFileName);
     },
   });
 
-  // Index base LOD0 body/leg/shoes meshes & tint any embedded #Hair*_S meshes
+  const eyeBlinkObjs = [...(base.eyeBlinkObjs || [])];
+  const extraUpdaters = [];
+  const registerNifObjUpdater = (nifObj) => {
+    if (nifObj?.update) {
+      extraUpdaters.push((dt, cam) => {
+        if (nifObj.root.visible) nifObj.update(dt, cam);
+      });
+    }
+  };
+  registerNifObjUpdater(base);
+
+  // Index base LOD0 body/leg/shoes meshes
   const baseParts = { body: [], leg: [], shoes: [] };
   for (const m of base.meshes) {
     const p = m.userData.nifPart;
@@ -152,7 +264,6 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
       body,
       leg,
       shoes,
-      // If a slot has a texture override without a setNifUrl, apply it to base mesh
       baseTex: {
         body: !layer.body?.setNifUrl && layer.body?.texUrl ? await loadDdsTexture(fullUrl(layer.body.texUrl)) : null,
         leg: !layer.legs?.setNifUrl && layer.legs?.texUrl ? await loadDdsTexture(fullUrl(layer.legs.texUrl)) : null,
@@ -205,12 +316,16 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
         },
       });
       effectiveFaceLink.add(faceObj.root);
+      if (faceObj.eyeBlinkObjs?.length) eyeBlinkObjs.push(...faceObj.eyeBlinkObjs);
+      registerNifObjUpdater(faceObj);
     }
   }
 
+  // Ensure every EyeShape mesh starts hidden (open eyes on face texture!)
+  for (const eo of eyeBlinkObjs) eo.visible = false;
+
   // 3. Attach Hair parts (Front / Top / Bottom / Acc) directly to official HairLink bone!
-  // Uses exact DirectX 9 D3DTOP_MODULATE2X (base_sRGB * detail_sRGB * 2) matching FxSkinningHairDetailMap!
-  const hairTopRoots = [];
+  const hairRootsByPart = { front: [], top: [], bottom: [], acc: [] };
   const hairColorHex = fr.hair?.colorHex || null;
 
   const tintHairMeshes = (meshes) => {
@@ -227,8 +342,18 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     }
   };
 
-  if (embeddedHairModels.size > 0) {
-    const embHairMeshes = base.meshes.filter((m) => /^hair/i.test(m.parent?.name || '') || /^#hair/i.test(m.parent?.parent?.name || ''));
+  if (embeddedHairPartByModel.size > 0) {
+    const embHairMeshes = [];
+    for (const m of base.meshes) {
+      const pName = m.parent?.name || '';
+      const gpName = m.parent?.parent?.name || '';
+      if (/^hair/i.test(pName) || /^#hair/i.test(gpName)) {
+        embHairMeshes.push(m);
+        const cleanModel = gpName.replace(/^#/, '').toLowerCase();
+        const pk = embeddedHairPartByModel.get(cleanModel);
+        if (pk && hairRootsByPart[pk]) hairRootsByPart[pk].push(m);
+      }
+    }
     tintHairMeshes(embHairMeshes);
   }
 
@@ -246,7 +371,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
       for (const m of hObj.meshes) {
         m.removeFromParent();
         base.root.add(m);
-        if (hp.part === 'top') hairTopRoots.push(m);
+        if (hairRootsByPart[hp.part]) hairRootsByPart[hp.part].push(m);
       }
     } else if (effectiveHairLink) {
       const hObj = await buildNifObject(hNif, {
@@ -254,12 +379,12 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
       });
       tintHairMeshes(hObj.meshes);
       effectiveHairLink.add(hObj.root);
-      if (hp.part === 'top') hairTopRoots.push(hObj.root);
+      if (hairRootsByPart[hp.part]) hairRootsByPart[hp.part].push(hObj.root);
     }
   }
 
-  // 4. Attach Weapons (RightHand / LeftHand) & Vanity/Costume Accessories (Hat, Eye, Mouth, Back, Tail)
-  const attachItemNif = async (bone, itemDef) => {
+  // 4. Attach Weapons, Accessories, Minimon (Left / Right shoulder pets), and Costume Effects (Fire Crystal!)
+  const attachItemNif = async (bone, itemDef, { hideSideNode = null, isCharAsset = false } = {}) => {
     if (!bone || !itemDef?.nifUrl) return null;
     const nif = await fetchNif(fullUrl(itemDef.nifUrl));
     if (!nif) return null;
@@ -267,26 +392,89 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
       resolveTexUrl: (texFileName, _part, useExternal) => {
         if (itemDef.texUrl) return fullUrl(itemDef.texUrl);
         if (!useExternal) return null;
-        return fullUrl(`/api/res/resitem/${encodeURIComponent(texFileName)}`);
+        return isCharAsset
+          ? defaultTexResolver(texFileName)
+          : fullUrl(`/api/res/resitem/${encodeURIComponent(texFileName)}`);
       },
     });
+    if (hideSideNode && obj.boneByName[hideSideNode]) {
+      obj.boneByName[hideSideNode].visible = false;
+    }
     bone.add(obj.root);
+    registerNifObjUpdater(obj);
     return obj.root;
   };
 
-  const acc = fr.accessories || {};
-  const [hatRoot, eyeRoot, mouthRoot, backRoot, tailRoot] = await Promise.all([
-    attachItemNif(effectiveHairLink, acc.hat),
-    attachItemNif(base.boneByName['Eye'], acc.eye),
-    attachItemNif(base.boneByName['Mouth'], acc.mouth),
-    attachItemNif(base.boneByName['Back'], acc.back),
-    attachItemNif(base.boneByName['Tail'], acc.tail),
+  const attachLayeredItem = async (bone, vanityDef, classicDef, opts = {}) => {
+    const same = (vanityDef?.nifUrl || null) === (classicDef?.nifUrl || null)
+      && (vanityDef?.texUrl || null) === (classicDef?.texUrl || null);
+    if (same) {
+      const r = await attachItemNif(bone, vanityDef, opts);
+      return { vanityRoot: r, classicRoot: r };
+    }
+    const [vanityRoot, classicRoot] = await Promise.all([
+      attachItemNif(bone, vanityDef, opts),
+      attachItemNif(bone, classicDef, opts),
+    ]);
+    return { vanityRoot, classicRoot };
+  };
+
+  const attachEffectSet = async (effectDef) => {
+    if (!effectDef?.attachments?.length) return [];
+    const roots = [];
+    for (const att of effectDef.attachments) {
+      const targetBone = base.boneByName[att.boneName]
+        || (att.boneName === 'World_Cos' ? base.root : base.boneByName['Chest']);
+      const r = await attachItemNif(targetBone, att, { isCharAsset: true });
+      if (r) roots.push(r);
+    }
+    return roots;
+  };
+
+  const vAcc = fr.accessories || {};
+  const cAcc = fr.classicAccessories || {};
+  const mm = fr.minimon || {};
+  const eff = fr.cosEffect || {};
+  const chestBone = base.boneByName['Chest'] || base.boneByName['Bip01 Spine1'];
+
+  const sameEffect = JSON.stringify(eff.vanity || null) === JSON.stringify(eff.classic || null);
+
+  const [
+    hatLayer,
+    eyeLayer,
+    mouthLayer,
+    backLayer,
+    tailLayer,
+    minimonLeftLayer,
+    minimonRightLayer,
+    vanityEffectRoots,
+    classicEffectRoots,
+  ] = await Promise.all([
+    attachLayeredItem(effectiveHairLink, vAcc.hat, cAcc.hat),
+    attachLayeredItem(base.boneByName['Eye'], vAcc.eye, cAcc.eye),
+    attachLayeredItem(base.boneByName['Mouth'], vAcc.mouth, cAcc.mouth),
+    attachLayeredItem(base.boneByName['Back'], vAcc.back, cAcc.back),
+    attachLayeredItem(base.boneByName['Tail'], vAcc.tail, cAcc.tail),
+    attachLayeredItem(chestBone, mm.vanityLeft, mm.classicLeft, { hideSideNode: 'Right' }),
+    attachLayeredItem(chestBone, mm.vanityRight, mm.classicRight, { hideSideNode: 'Left' }),
+    attachEffectSet(eff.vanity),
+    sameEffect ? Promise.resolve(null) : attachEffectSet(eff.classic),
     attachItemNif(base.boneByName['RightHand'], fr.rightHand ? { nifUrl: fr.rightHand } : null),
     attachItemNif(base.boneByName['LeftHand'], fr.leftHand ? { nifUrl: fr.leftHand } : null),
   ]);
 
-  const accessoryRoots = [hatRoot, eyeRoot, mouthRoot, backRoot, tailRoot].filter(Boolean);
-  const hatHidesTopHair = Boolean(hatRoot && acc.hat?.ivetIndex === 2);
+  const layeredPairs = [hatLayer, eyeLayer, mouthLayer, backLayer, tailLayer, minimonLeftLayer, minimonRightLayer];
+
+  const resolveHiddenHairParts = (hatDef, hatObj) => {
+    if (!hatObj || !hatDef) return new Set();
+    if (Array.isArray(hatDef.hideHairParts)) return new Set(hatDef.hideHairParts);
+    // Fallback from ItemViewEquipTypeInfo.shn HairVisibleState table
+    const iv = Number(hatDef.ivetIndex || 0);
+    if (iv === 1) return new Set(['top']);
+    if (iv === 2 || iv === 3) return new Set(['top', 'front', 'acc']);
+    if (iv === 4) return new Set(['top', 'front', 'bottom', 'acc']);
+    return new Set();
+  };
 
   // Switch between full 1:1 XelionCore Vanity/Style layer vs Classic base layer
   let showVanity = Boolean(fr.hasVanity);
@@ -314,18 +502,54 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
       }
     }
 
-    for (const r of accessoryRoots) r.visible = useVanity;
-    for (const hr of hairTopRoots) hr.visible = !(useVanity && hatHidesTopHair);
+    for (const pair of layeredPairs) {
+      if (pair.vanityRoot === pair.classicRoot) {
+        if (pair.vanityRoot) pair.vanityRoot.visible = Boolean(useVanity ? pair.vanityRoot : pair.classicRoot);
+      } else {
+        if (pair.vanityRoot) pair.vanityRoot.visible = useVanity;
+        if (pair.classicRoot) pair.classicRoot.visible = !useVanity;
+      }
+    }
+
+    if (sameEffect) {
+      for (const r of vanityEffectRoots) r.visible = true;
+    } else {
+      for (const r of vanityEffectRoots) r.visible = useVanity;
+      for (const r of (classicEffectRoots || [])) r.visible = !useVanity;
+    }
+
+    const activeHatDef = useVanity ? vAcc.hat : cAcc.hat;
+    const activeHatRoot = useVanity ? hatLayer.vanityRoot : hatLayer.classicRoot;
+    const hiddenHair = resolveHiddenHairParts(activeHatDef, activeHatRoot);
+    for (const [partKey, list] of Object.entries(hairRootsByPart)) {
+      const vis = !hiddenHair.has(partKey);
+      for (const hr of list) hr.visible = vis;
+    }
   };
 
   applyLayerVisibility(showVanity);
 
-  // 5. Load real Gamebryo .kf animations (Idle, Run, Walk, Sit)
-  const [idleClip, runClip, walkClip, sitClip] = await Promise.all([
+  // 5. Load real Gamebryo .kf animations (Idle, Run, Walk, Sit, and all 5 Jump sequences!)
+  const [
+    idleClip,
+    runClip,
+    walkClip,
+    sitClip,
+    jumpStandStartClip,
+    jumpRunStartClip,
+    jumpAirClip,
+    jumpStandLandClip,
+    jumpRunLandClip,
+  ] = await Promise.all([
     fetchKf(fullUrl(fr.anims?.idle)),
     fetchKf(fullUrl(fr.anims?.run)),
     fetchKf(fullUrl(fr.anims?.walk)),
     fetchKf(fullUrl(fr.anims?.sit)),
+    fetchKf(fullUrl(fr.anims?.jumpStandStart)),
+    fetchKf(fullUrl(fr.anims?.jumpRunStart)),
+    fetchKf(fullUrl(fr.anims?.jumpAir)),
+    fetchKf(fullUrl(fr.anims?.jumpStandLand)),
+    fetchKf(fullUrl(fr.anims?.jumpRunLand)),
   ]);
 
   // 6. Wrap Gamebryo Z-up character ONCE into Three.js Y-up meters (ZERO double-scale!)
@@ -344,6 +568,14 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     run: runClip,
     walk: walkClip,
     sit: sitClip,
+    jumpStandStart: jumpStandStartClip,
+    jumpRunStart: jumpRunStartClip,
+    jumpAir: jumpAirClip,
+    jumpStandLand: jumpStandLandClip,
+    jumpRunLand: jumpRunLandClip,
+  }, {
+    eyeBlinkObjs,
+    extraUpdaters,
   });
 
   // Apply frame 0 of idle immediately so character spawns in its exact Fiesta stance!

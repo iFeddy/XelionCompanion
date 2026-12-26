@@ -179,10 +179,14 @@ export class Player {
 
   jump() {
     if (this.airborne) return;
+    const wasRunning = Math.hypot(this.vel.x, this.vel.z) > 1.2 || this.anim.speed > 0.25;
     this.standUp();
     this.airborne = true;
     this.velY = 6.2;
     this.anim.jumpT = 0.01;
+    if (typeof this.anim.triggerJump === 'function') {
+      this.anim.triggerJump(wasRunning);
+    }
   }
 
   moveTo(x, z) {
@@ -289,6 +293,9 @@ export class Player {
         this.velY = 0;
         this.airborne = false;
         this.anim.jumpT = 0;
+        if (typeof this.anim.triggerLand === 'function') {
+          this.anim.triggerLand(spd > 0.8);
+        }
       }
     }
 
@@ -298,7 +305,7 @@ export class Player {
     this.anim.groundSpeed = spd;
     this.anim.moveDir = 1;
     this.anim.sitTarget = this.sitting ? 1 : 0;
-    this.anim.update(dt, null);
+    this.anim.update(dt, G.cam?.camera || null);
 
     // Subtle glow pulse for dual blades
     if (this._bladeMeshes.length) bladeTime.value = G.time;

@@ -416,10 +416,12 @@ function evalTrackTransform(kf, boneName, interp, localT, uNorm, accumName, rest
   return { hasPos: hasPos || Boolean(rest), hasQuat: hasQuat || Boolean(rest) };
 }
 
-export function applyKfPose(kf, elapsedTime, boneByName, restPose = null, blendAlpha = 1.0) {
+export function applyKfPose(kf, elapsedTime, boneByName, restPose = null, blendAlpha = 1.0, loop = true) {
   if (!kf || !kf.tracks.length) return;
   const dur = kf.duration || 1;
-  const wrapped = ((elapsedTime % dur) + dur) % dur;
+  const wrapped = loop
+    ? (((elapsedTime % dur) + dur) % dur)
+    : Math.max(0, Math.min(dur, elapsedTime));
   const localT = kf.startTime + wrapped;
   const uNorm = wrapped / dur;
   const seq = kf.blocks.find((b) => b.type === 'NiControllerSequence');

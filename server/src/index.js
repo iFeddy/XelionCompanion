@@ -248,8 +248,12 @@ async function hydrateCharacter(row) {
   const vanityBootsEq = pickSlot(37, 22, 21);
 
   const buildOutfitLayer = (bodyEq, legsEq, bootsEq) => {
-    // IVET_Index === 15 (e.g. COS_Nightmare01_P, set018.nif): full-body costume suit replaces Body + Leg + Shoes!
-    const isFullSuit = Boolean(bodyEq && bodyEq.ivetIndex === 15 && bodyEq.setNifUrl);
+    // ItemViewEquipTypeInfo.shn: IVET_Index 10 / 15 have CosArmor=1, CosPants=1, CosBoots=1 (full-body costume suit!)
+    const bodyIvet = bodyEq ? catalog.getIvetInfo(bodyEq.ivetIndex) : null;
+    const isFullSuit = Boolean(
+      bodyEq && bodyEq.setNifUrl
+      && ((bodyIvet?.cosArmor && bodyIvet?.cosPants && bodyIvet?.cosBoots) || bodyEq.ivetIndex === 15),
+    );
     if (isFullSuit) {
       return {
         isFullSuit: true,
@@ -266,12 +270,35 @@ async function hydrateCharacter(row) {
     };
   };
 
-  const accOf = (eq) => (eq?.linkNifUrl ? {
-    name: eq.name,
-    nifUrl: eq.linkNifUrl,
-    texUrl: eq.textureUrl || null,
-    ivetIndex: eq.ivetIndex || 0,
-  } : null);
+  const accOf = (eq) => {
+    if (!eq?.linkNifUrl) return null;
+    const ivet = catalog.getIvetInfo(eq.ivetIndex);
+    return {
+      name: eq.name,
+      inxName: eq.inxName,
+      nifUrl: eq.linkNifUrl,
+      texUrl: eq.textureUrl || null,
+      ivetIndex: eq.ivetIndex || 0,
+      hideHairParts: ivet.hideHairParts,
+    };
+  };
+
+  const effectOf = (eq) => {
+    if (!eq?.inxName) return null;
+    const dummies = catalog.getDummyAttachments(eq.inxName, gender);
+    const attachments = [];
+    for (const d of dummies) {
+      if (!d.boneName) continue;
+      const nifUrl = findClientAsset(d.nif, 'nif', ctx);
+      if (!nifUrl) continue;
+      const texUrl = d.tex ? findClientAsset(d.tex, 'dds', ctx) : null;
+      attachments.push({ boneName: d.boneName, dummyType: d.dummyType, nifUrl, texUrl });
+    }
+    if (!attachments.length && eq.linkNifUrl) {
+      attachments.push({ boneName: 'Chest', dummyType: 6, nifUrl: eq.linkNifUrl, texUrl: eq.textureUrl || null });
+    }
+    return attachments.length ? { name: eq.name, inxName: eq.inxName, attachments } : null;
+  };
 
   const vanityOutfit = buildOutfitLayer(vanityBodyEq, vanityLegsEq, vanityBootsEq);
   const classicOutfit = buildOutfitLayer(classicBodyEq, classicLegsEq, classicBootsEq);
@@ -282,6 +309,26 @@ async function hydrateCharacter(row) {
     mouth: accOf(pickSlot(33, 24)),
     back: accOf(pickSlot(34, 9)),
     tail: accOf(pickSlot(39, 18)),
+  };
+
+  const classicAccessories = {
+    hat: accOf(pickSlot(27, 2)),
+    eye: accOf(pickSlot(26)),
+    mouth: accOf(pickSlot(24)),
+    back: accOf(pickSlot(9)),
+    tail: accOf(pickSlot(18)),
+  };
+
+  const minimon = {
+    vanityLeft: accOf(pickSlot(38, 25)),
+    vanityRight: accOf(pickSlot(40, 28)),
+    classicLeft: accOf(pickSlot(25)),
+    classicRight: accOf(pickSlot(28)),
+  };
+
+  const cosEffect = {
+    vanity: effectOf(pickSlot(41, 17)),
+    classic: effectOf(pickSlot(17)),
   };
 
   const fiestaRender = {
@@ -313,9 +360,13 @@ async function hydrateCharacter(row) {
     vanityOutfit,
     classicOutfit,
     accessories,
+    classicAccessories,
+    minimon,
+    cosEffect,
     hasVanity: Boolean(
       fiestaEquips[31] || fiestaEquips[32] || fiestaEquips[33] || fiestaEquips[34]
-      || fiestaEquips[35] || fiestaEquips[36] || fiestaEquips[37] || fiestaEquips[39],
+      || fiestaEquips[35] || fiestaEquips[36] || fiestaEquips[37] || fiestaEquips[38]
+      || fiestaEquips[39] || fiestaEquips[40] || fiestaEquips[41],
     ),
     rightHand: mainWeapon?.linkNifUrl || null,
     leftHand: offWeapon?.linkNifUrl || null,
@@ -324,6 +375,11 @@ async function hydrateCharacter(row) {
       run: findKf(`${kfmBase}_Bip01_Run_${stance}`, `${kfmBase}_Bip01_Run_Non`, `${kfmBase}_Bip01_Run_One`),
       walk: findKf(`${kfmBase}_Bip01_Walk_${stance}`, `${kfmBase}_Bip01_Walk_One`, `${kfmBase}_Bip01_Walk_Non`),
       sit: findKf(`${kfmBase}_Bip01_Emotion_ActSitKeep`, `${kfmBase}_Bip01_Emotion_ActSit`, `${kfmBase}_Bip01_Sit`),
+      jumpStandStart: findKf(`${kfmBase}_Bip01_JumpStand_JumpStart`),
+      jumpRunStart: findKf(`${kfmBase}_Bip01_JumpRun_JumpStart`, `${kfmBase}_Bip01_JumpStand_JumpStart`),
+      jumpAir: findKf(`${kfmBase}_Bip01_Jump_DownHill`),
+      jumpStandLand: findKf(`${kfmBase}_Bip01_JumpStand_Land`),
+      jumpRunLand: findKf(`${kfmBase}_Bip01_JumpRun_Land`, `${kfmBase}_Bip01_JumpStand_Land`),
     },
   };
 
