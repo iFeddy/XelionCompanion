@@ -512,38 +512,88 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
   const textures = [];
   const materials = [];
   const meshes = [];
+  const skins = [];
   const nodes = [];
 
   const texCache = new Map();
-  function getTextureIndex(texName) {
-    if (!texName) return -1;
-    const key = texName.toLowerCase();
-    if (texCache.has(key)) return texCache.get(key);
-    const file = findTextureFile(texName, dirs);
-    if (!file) return -1;
+  function addPngImage(pngBuf, name) {
+    const bv = pushBin(pngBuf);
+    const bvIdx = bufferViews.length;
+    bufferViews.push({ buffer: 0, byteOffset: bv.byteOffset, byteLength: bv.byteLength });
+    const imgIdx = images.length;
+    images.push({ bufferView: bvIdx, mimeType: 'image/png', name });
+    const texIdx = textures.length;
+    textures.push({ source: imgIdx });
+    return texIdx;
+  }
+
+  function decodeEmbeddedPixelData(pd, name) {
+    if (!pd || !pd.mips || !pd.mips.length || !pd.raw) return -1;
+    const { w, h } = pd.mips[0];
+    // Build a synthetic 128-byte DDS header for DXT1 (4), DXT3 (5), DXT5 (6) or raw RGBA (1) / RGB (0)
     try {
-      const dds = decodeDDS(fs.readFileSync(file));
-      const png = encodePNG(dds.width, dds.height, dds.rgba);
-      const bv = pushBin(png);
-      const bvIdx = bufferViews.length;
-      bufferViews.push({ buffer: 0, byteOffset: bv.byteOffset, byteLength: bv.byteLength });
-      const imgIdx = images.length;
-      images.push({ bufferView: bvIdx, mimeType: 'image/png', name: path.basename(file) });
-      const texIdx = textures.length;
-      textures.push({ source: imgIdx });
-      texCache.set(key, texIdx);
-      return texIdx;
+      if (pd.pixelFormat === 4 || pd.pixelFormat === 5 || pd.pixelFormat === 6) {
+        const fourcc = pd.pixelFormat === 4 ? 'DXT1' : pd.pixelFormat === 5 ? 'DXT3' : 'DXT5';
+        const hdr = Buffer.alloc(128);
+        hdr.write('DDS ', 0, 4, 'ascii');
+        hdr.writeUInt32LE(124, 4);
+        hdr.writeUInt32LE(h, 12);
+        hdr.writeUInt32LE(w, 16);
+        hdr.writeUInt32LE(0x4, 80); // DDPF_FOURCC
+        hdr.write(fourcc, 84, 4, 'ascii');
+        const dds = decodeDDS(Buffer.concat([hdr, pd.raw]));
+        return addPngImage(encodePNG(dds.width, dds.height, dds.rgba), name || 'embedded.png');
+      }
+      if (pd.pixelFormat === 1 && pd.raw.length >= w * h * 4) {
+        return addPngImage(encodePNG(w, h, pd.raw.subarray(0, w * h * 4)), name || 'embedded.png');
+      }
+      if (pd.pixelFormat === 0 && pd.raw.length >= w * h * 3) {
+        const rgba = new Uint8Array(w * h * 4);
+        for (let i = 0; i < w * h; i++) {
+          rgba[i * 4] = pd.raw[i * 3];
+          rgba[i * 4 + 1] = pd.raw[i * 3 + 1];
+          rgba[i * 4 + 2] = pd.raw[i * 3 + 2];
+          rgba[i * 4 + 3] = 255;
+        }
+        return addPngImage(encodePNG(w, h, rgba), name || 'embedded.png');
+      }
     } catch (err) {
-      console.warn(`[nif2glb] Texture decode failed for ${file}:`, err.message);
-      return -1;
+      console.warn(`[nif2glb] Embedded NiPixelData decode failed for ${name}:`, err.message);
     }
+    return -1;
+  }
+
+  function getTextureIndex(srcBlock) {
+    if (!srcBlock) return -1;
+    const texName = srcBlock.fileName || '';
+    const key = srcBlock.useExternal ? texName.toLowerCase() : `embedded:${srcBlock.index}`;
+    if (key && texCache.has(key)) return texCache.get(key);
+
+    let texIdx = -1;
+    if (!srcBlock.useExternal && srcBlock.pixelData >= 0) {
+      texIdx = decodeEmbeddedPixelData(nif.blocks[srcBlock.pixelData], path.basename(texName || `tex_${srcBlock.index}`));
+    }
+    if (texIdx < 0 && texName) {
+      const file = findTextureFile(texName, dirs);
+      if (file) {
+        try {
+          const dds = decodeDDS(fs.readFileSync(file));
+          texIdx = addPngImage(encodePNG(dds.width, dds.height, dds.rgba), path.basename(file));
+        } catch (err) {
+          console.warn(`[nif2glb] Texture decode failed for ${file}:`, err.message);
+        }
+      }
+    }
+    if (texIdx >= 0 && key) texCache.set(key, texIdx);
+    return texIdx;
   }
 
   function addAccessor(typedArr, type, componentType, target) {
     const bv = pushBin(typedArr);
     const bvIdx = bufferViews.length;
     bufferViews.push({ buffer: 0, byteOffset: bv.byteOffset, byteLength: bv.byteLength, ...(target ? { target } : {}) });
-    const count = type === 'SCALAR' ? typedArr.length : type === 'VEC2' ? typedArr.length / 2 : typedArr.length / 3;
+    const compPerElem = type === 'SCALAR' ? 1 : type === 'VEC2' ? 2 : type === 'VEC3' ? 3 : type === 'VEC4' ? 4 : 16;
+    const count = typedArr.length / compPerElem;
     const acc = { bufferView: bvIdx, componentType, count, type };
     if (type === 'VEC3') {
       const min = [Infinity, Infinity, Infinity];
@@ -563,6 +613,8 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
   }
 
   const blockToNode = new Map();
+  const pendingSkins = [];
+  const seenSkinnedTex = new Set();
 
   function buildNode(blockIdx) {
     if (blockIdx < 0 || blockIdx >= nif.blocks.length) return -1;
@@ -570,10 +622,19 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
     const b = nif.blocks[blockIdx];
     if (!b || !b.translation) return -1;
 
+    // Skip 3DS Max invisible bone/biped helper meshes & weapon trail planes
+    const bName = b.name || '';
+    if ((b.type === 'NiTriShape' || b.type === 'NiTriStrips') && (/^(Biped Object|Bone)/i.test(bName))) {
+      return -1;
+    }
+    if (b.type === 'NiNode' && /^AfterImg/i.test(bName)) {
+      return -1;
+    }
+
     const nodeIdx = nodes.length;
     blockToNode.set(blockIdx, nodeIdx);
     const node = {
-      name: b.name || `${b.type}_${blockIdx}`,
+      name: bName || `${b.type}_${blockIdx}`,
       translation: b.translation,
       rotation: mat3ToQuat(b.rotation),
       scale: [b.scale, b.scale, b.scale],
@@ -584,6 +645,7 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
     if ((b.type === 'NiTriShape' || b.type === 'NiTriStrips') && b.data >= 0) {
       const gd = nif.blocks[b.data];
       if (gd && gd.vertices && gd.triangles && gd.triangles.length >= 3) {
+        let srcTexBlock = null;
         let texFile = null;
         let diffuse = [1, 1, 1];
         let alpha = 1;
@@ -592,8 +654,8 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
           const prop = nif.blocks[pi];
           if (!prop) continue;
           if (prop.type === 'NiTexturingProperty' && prop.baseTex && prop.baseTex.source >= 0) {
-            const src = nif.blocks[prop.baseTex.source];
-            if (src && src.fileName) texFile = src.fileName;
+            srcTexBlock = nif.blocks[prop.baseTex.source];
+            if (srcTexBlock && srcTexBlock.fileName) texFile = srcTexBlock.fileName;
           } else if (prop.type === 'NiMaterialProperty') {
             diffuse = prop.diffuse;
             alpha = prop.alpha;
@@ -602,34 +664,87 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
           }
         }
 
-        const texIdx = getTextureIndex(texFile);
-        const matIdx = materials.length;
-        const mat = {
-          name: texFile ? path.basename(texFile) : (b.name || `mat_${matIdx}`),
-          doubleSided: true,
-          pbrMetallicRoughness: {
-            baseColorFactor: [diffuse[0], diffuse[1], diffuse[2], alpha],
-            metallicFactor: 0.05,
-            roughnessFactor: 0.85,
-            ...(texIdx >= 0 ? { baseColorTexture: { index: texIdx } } : {}),
-          },
-          ...(alphaTest ? { alphaMode: 'MASK', alphaCutoff: 0.45 } : {}),
-        };
-        materials.push(mat);
+        // For character NIFs with LOD0/LOD1/LOD2 skinned duplicates of Body/Legs/Shoes, keep only LOD0 (first)
+        const texKey = texFile ? path.basename(texFile.replace(/\\/g, '/')).toLowerCase() : '';
+        const isDuplicateLod = b.skin >= 0 && texKey && seenSkinnedTex.has(texKey);
+        if (b.skin >= 0 && texKey) seenSkinnedTex.add(texKey);
 
-        const attributes = {
-          POSITION: addAccessor(gd.vertices, 'VEC3', 5126, 34962),
-        };
-        if (gd.normals) attributes.NORMAL = addAccessor(gd.normals, 'VEC3', 5126, 34962);
-        if (gd.uvSets && gd.uvSets[0]) attributes.TEXCOORD_0 = addAccessor(gd.uvSets[0], 'VEC2', 5126, 34962);
-        const indices = addAccessor(gd.triangles, 'SCALAR', 5123, 34963);
+        if (!isDuplicateLod) {
+          const texIdx = getTextureIndex(srcTexBlock);
+          const matIdx = materials.length;
+          const matName = texFile ? path.basename(texFile.replace(/\\/g, '/')) : (bName || `mat_${matIdx}`);
+          const mat = {
+            name: matName,
+            doubleSided: true,
+            pbrMetallicRoughness: {
+              baseColorFactor: [diffuse[0], diffuse[1], diffuse[2], alpha],
+              metallicFactor: 0.05,
+              roughnessFactor: 0.85,
+              ...(texIdx >= 0 ? { baseColorTexture: { index: texIdx } } : {}),
+            },
+            ...(alphaTest ? { alphaMode: 'MASK', alphaCutoff: 0.45 } : {}),
+          };
+          materials.push(mat);
 
-        const meshIdx = meshes.length;
-        meshes.push({
-          name: b.name || `mesh_${meshIdx}`,
-          primitives: [{ attributes, indices, material: matIdx }],
-        });
-        node.mesh = meshIdx;
+          const attributes = {
+            POSITION: addAccessor(gd.vertices, 'VEC3', 5126, 34962),
+          };
+          if (gd.normals) attributes.NORMAL = addAccessor(gd.normals, 'VEC3', 5126, 34962);
+          if (gd.uvSets && gd.uvSets[0]) attributes.TEXCOORD_0 = addAccessor(gd.uvSets[0], 'VEC2', 5126, 34962);
+
+          // Build glTF skinning attributes from NiSkinInstance + NiSkinData
+          if (b.skin >= 0) {
+            const skinInst = nif.blocks[b.skin];
+            const skinData = skinInst && skinInst.data >= 0 ? nif.blocks[skinInst.data] : null;
+            if (skinInst && skinData && skinInst.bones.length === skinData.boneList.length) {
+              const nv = gd.numVertices;
+              const vJoints = new Uint16Array(nv * 4);
+              const vWeights = new Float32Array(nv * 4);
+              const vCount = new Uint8Array(nv);
+
+              for (let bi = 0; bi < skinData.boneList.length; bi++) {
+                for (const [vi, w] of skinData.boneList[bi].weights) {
+                  if (vi >= nv || w <= 0) continue;
+                  const c = vCount[vi];
+                  if (c < 4) {
+                    vJoints[vi * 4 + c] = bi;
+                    vWeights[vi * 4 + c] = w;
+                    vCount[vi] = c + 1;
+                  } else {
+                    // replace smallest weight if this one is larger
+                    let minK = 0;
+                    for (let k = 1; k < 4; k++) if (vWeights[vi * 4 + k] < vWeights[vi * 4 + minK]) minK = k;
+                    if (w > vWeights[vi * 4 + minK]) {
+                      vJoints[vi * 4 + minK] = bi;
+                      vWeights[vi * 4 + minK] = w;
+                    }
+                  }
+                }
+              }
+              // normalize weights per vertex
+              for (let vi = 0; vi < nv; vi++) {
+                const sum = vWeights[vi * 4] + vWeights[vi * 4 + 1] + vWeights[vi * 4 + 2] + vWeights[vi * 4 + 3];
+                if (sum > 1e-6) {
+                  for (let k = 0; k < 4; k++) vWeights[vi * 4 + k] /= sum;
+                } else {
+                  vWeights[vi * 4] = 1;
+                }
+              }
+
+              attributes.JOINTS_0 = addAccessor(vJoints, 'VEC4', 5123, 34962);
+              attributes.WEIGHTS_0 = addAccessor(vWeights, 'VEC4', 5126, 34962);
+              pendingSkins.push({ nodeIdx, skinInst, skinData });
+            }
+          }
+
+          const indices = addAccessor(gd.triangles, 'SCALAR', 5123, 34963);
+          const meshIdx = meshes.length;
+          meshes.push({
+            name: matName || bName || `mesh_${meshIdx}`,
+            primitives: [{ attributes, indices, material: matIdx }],
+          });
+          node.mesh = meshIdx;
+        }
       }
     }
 
@@ -653,6 +768,37 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
     const n = buildNode(rIdx);
     if (n >= 0) rootChildren.push(n);
   }
+
+  // Finalize glTF skins now that all bone nodes exist in blockToNode
+  for (const { nodeIdx, skinInst, skinData } of pendingSkins) {
+    const joints = skinInst.bones.map((bi) => blockToNode.get(bi)).filter((x) => x !== undefined);
+    if (joints.length !== skinInst.bones.length) continue;
+
+    const ibm = new Float32Array(joints.length * 16);
+    for (let bi = 0; bi < joints.length; bi++) {
+      const bd = skinData.boneList[bi];
+      const m = bd.rot; // row-major 3x3
+      const s = bd.scale;
+      const t = bd.trans;
+      // glTF column-major 4x4: col0=(m00,m10,m20,0), col1=(m01,m11,m21,0), col2=(m02,m12,m22,0), col3=(tx,ty,tz,1)
+      const o = bi * 16;
+      ibm[o + 0] = m[0] * s; ibm[o + 1] = m[3] * s; ibm[o + 2] = m[6] * s; ibm[o + 3] = 0;
+      ibm[o + 4] = m[1] * s; ibm[o + 5] = m[4] * s; ibm[o + 6] = m[7] * s; ibm[o + 7] = 0;
+      ibm[o + 8] = m[2] * s; ibm[o + 9] = m[5] * s; ibm[o + 10] = m[8] * s; ibm[o + 11] = 0;
+      ibm[o + 12] = t[0];    ibm[o + 13] = t[1];    ibm[o + 14] = t[2];    ibm[o + 15] = 1;
+    }
+
+    const ibmAcc = addAccessor(ibm, 'MAT4', 5126);
+    const skinIdx = skins.length;
+    const skelNode = blockToNode.get(skinInst.skeletonRoot);
+    skins.push({
+      inverseBindMatrices: ibmAcc,
+      joints,
+      ...(skelNode !== undefined ? { skeleton: skelNode } : {}),
+    });
+    nodes[nodeIdx].skin = skinIdx;
+  }
+
   const wrapperIdx = nodes.length;
   nodes.push({
     name: path.basename(nifPath, path.extname(nifPath)),
@@ -667,6 +813,7 @@ export function convertNifToGlb(nifPath, outGlbPath, { searchDirs = [], scale = 
     scenes: [{ nodes: [wrapperIdx] }],
     nodes,
     meshes,
+    ...(skins.length ? { skins } : {}),
     materials,
     ...(textures.length ? { textures } : {}),
     ...(images.length ? { images } : {}),

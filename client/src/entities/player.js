@@ -2,6 +2,7 @@
 // Stripped of all combat, skills, monsters, NPCs, loot, quests and open-world portals.
 import * as THREE from 'three';
 import { createFighter } from './fighter.js';
+import { fiestaAvatarReady, createFiestaAvatar } from './fiestaAvatar.js';
 import { dualBladesReady, attachDualBlades, bladeTime, buildBattleAxe } from './weapons.js';
 import { mocapReady, getMocap } from './mocap.js';
 import { applyOutfit } from './outfit.js';
@@ -16,14 +17,16 @@ const ACCEL = 28;
 const BRAKE = 24;
 
 export class Player {
-  constructor(character = {}) {
+  constructor(character = {}, apiBaseUrl = 'http://localhost:3001') {
     const look = character.look || {};
-    const f = createFighter(tintOf(look));
+    const f = fiestaAvatarReady()
+      ? createFiestaAvatar(character, apiBaseUrl)
+      : createFighter(tintOf(look));
     this.rig = f.rig;
     this.anim = f.anim;
     this.root = f.root;
 
-    if (mocapReady() && this.rig.legGeo) this.anim.useMocap(getMocap());
+    if (!this.rig.isFiesta && mocapReady() && this.rig.legGeo) this.anim.useMocap(getMocap());
 
     this.id = character.id || 'local-1';
     this.name = character.name || 'Aventurero';
@@ -70,6 +73,7 @@ export class Player {
   }
 
   applyOutfit() {
+    if (this.rig.isFiesta) return;
     applyOutfit(this.rig, this.equipment, tintOf(this.look));
   }
 
@@ -96,6 +100,7 @@ export class Player {
   }
 
   applyWeaponLook() {
+    if (this.rig.isFiesta) return;
     const it = ITEMS[this.equipment.weapon];
     const kind = this.weaponKind();
 

@@ -2,6 +2,7 @@
 import { preloadPlayerModel, preloadSuit } from '../entities/playerModel.js';
 import { preloadDualBlades } from '../entities/weapons.js';
 import { preloadMocap } from '../entities/mocap.js';
+import { preloadFiestaAvatar } from '../entities/fiestaAvatar.js';
 
 let loaded = false;
 
@@ -13,10 +14,10 @@ export const assetManager = {
     }
 
     const tasks = [
-      { pct: 35, label: 'Cargando modelo base del personaje…', fn: () => preloadPlayerModel() },
-      { pct: 65, label: 'Cargando animaciones…', fn: () => preloadMocap() },
-      { pct: 85, label: 'Cargando equipamiento 3D…', fn: () => preloadDualBlades() },
-      { pct: 96, label: 'Cargando sets especiales…', fn: () => preloadSuit('hieb') },
+      { pct: 35, label: 'Cargando modelos reales de Fiesta Online…', fn: () => preloadFiestaAvatar() },
+      { pct: 60, label: 'Cargando modelo alternativo…', fn: () => preloadPlayerModel() },
+      { pct: 80, label: 'Cargando animaciones…', fn: () => preloadMocap() },
+      { pct: 95, label: 'Cargando equipamiento 3D…', fn: () => preloadDualBlades() },
     ];
 
     for (const t of tasks) {

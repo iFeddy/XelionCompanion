@@ -2,6 +2,7 @@
 // live appearance/equipment preview, and character creation modal.
 import * as THREE from 'three';
 import { createFighter } from '../entities/fighter.js';
+import { fiestaAvatarReady, createFiestaAvatar } from '../entities/fiestaAvatar.js';
 import { applyOutfit } from '../entities/outfit.js';
 import { dualBladesReady, attachDualBlades, buildBattleAxe } from '../entities/weapons.js';
 import { mocapReady, getMocap } from '../entities/mocap.js';
@@ -87,25 +88,29 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
     }
     if (!character) return;
 
-    const f = createFighter(tintOf(character.look));
-    if (mocapReady() && f.rig.legGeo) f.anim.useMocap(getMocap());
-    applyOutfit(f.rig, character.equipment || {}, tintOf(character.look));
+    const f = fiestaAvatarReady()
+      ? createFiestaAvatar(character, state.apiBaseUrl)
+      : createFighter(tintOf(character.look));
+    if (!f.rig.isFiesta) {
+      if (mocapReady() && f.rig.legGeo) f.anim.useMocap(getMocap());
+      applyOutfit(f.rig, character.equipment || {}, tintOf(character.look));
 
-    // Attach equipped weapon preview
-    const wId = character.equipment?.weapon;
-    const it = wId ? ITEMS[wId] : null;
-    if (f.rig.sword) f.rig.sword.visible = false;
-    if (it) {
-      if (it.weaponClass === 'dual' && dualBladesReady(it.look?.model)) {
-        attachDualBlades(f.rig, it.look);
-        f.anim.weaponStyle = 'dual';
-      } else if (it.weaponClass === 'axe') {
-        const axe = buildBattleAxe(it.look || {});
-        if (axe && f.rig.weaponHolder) f.rig.weaponHolder.add(axe);
-        f.anim.weaponStyle = 'axe';
-      } else if (f.rig.sword) {
-        f.rig.sword.visible = true;
-        f.anim.weaponStyle = 'sword';
+      // Attach equipped weapon preview
+      const wId = character.equipment?.weapon;
+      const it = wId ? ITEMS[wId] : null;
+      if (f.rig.sword) f.rig.sword.visible = false;
+      if (it) {
+        if (it.weaponClass === 'dual' && dualBladesReady(it.look?.model)) {
+          attachDualBlades(f.rig, it.look);
+          f.anim.weaponStyle = 'dual';
+        } else if (it.weaponClass === 'axe') {
+          const axe = buildBattleAxe(it.look || {});
+          if (axe && f.rig.weaponHolder) f.rig.weaponHolder.add(axe);
+          f.anim.weaponStyle = 'axe';
+        } else if (f.rig.sword) {
+          f.rig.sword.visible = true;
+          f.anim.weaponStyle = 'sword';
+        }
       }
     }
 

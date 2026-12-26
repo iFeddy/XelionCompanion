@@ -195,7 +195,7 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
       fx = new Effects(engine.scene);
       G.fx = fx;
 
-      player = new Player(character);
+      player = new Player(character, state.apiBaseUrl);
       player.attach(engine.scene);
       G.player = player;
 

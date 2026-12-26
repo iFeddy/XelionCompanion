@@ -174,6 +174,34 @@ app.get('/api/catalog/hair-colors', (_req, res) => {
   res.json({ hairColors: catalog.listHairColors() });
 });
 
+const texPngCache = new Map();
+app.get('/api/texture/:folder/:file', (req, res) => {
+  const folder = String(req.params.folder || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const file = String(req.params.file || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+  if (!folder || !file) return res.status(400).end();
+  const key = `${folder}/${file}`.toLowerCase();
+  if (texPngCache.has(key)) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(texPngCache.get(key));
+  }
+  try {
+    const dir = path.join(CLIENT_DIR, 'reschar', folder);
+    const full = findFileCaseInsensitive(dir, file.endsWith('.dds') || file.endsWith('.DDS') ? file : `${file}.dds`)
+      || findFileCaseInsensitive(path.join(CLIENT_DIR, 'reschar', 'Common'), file.endsWith('.dds') || file.endsWith('.DDS') ? file : `${file}.dds`);
+    if (!full) return res.status(404).end();
+    const dds = decodeDDS(fs.readFileSync(full));
+    const png = encodePNG(dds.width, dds.height, dds.rgba);
+    texPngCache.set(key, png);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(png);
+  } catch (err) {
+    console.warn('[texture]', folder, file, err.message);
+    return res.status(500).end();
+  }
+});
+
 app.get('/api/icon/:file/:index', (req, res) => {
   const file = String(req.params.file || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const idx = Number(req.params.index);
