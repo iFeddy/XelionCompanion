@@ -62,8 +62,16 @@ function readTexDesc(r) {
   const clampMode = r.u32();
   const filterMode = r.u32();
   const uvSet = r.u32();
-  if (r.bool()) r.skip(32); // hasTexTransform: vec2 trans(8) + vec2 scale(8) + f32 wRot(4) + u32 type(4) + vec2 center(8)
-  return { source, clampMode, filterMode, uvSet };
+  let texTransform = null;
+  if (r.bool()) {
+    const trans = [r.f32(), r.f32()];
+    const scale = [r.f32(), r.f32()];
+    const rot = r.f32();
+    const method = r.u32();
+    const center = [r.f32(), r.f32()];
+    texTransform = { trans, scale, rot, method, center };
+  }
+  return { source, clampMode, filterMode, uvSet, texTransform };
 }
 
 function readNiGeometryData(r) {
@@ -314,15 +322,24 @@ export function parseNifBuffer(arrayBuffer) {
         const applyMode = r.u32();
         const tc = r.u32();
         let baseTex = null;
+        const slots = new Array(tc).fill(null);
         for (let t = 0; t < tc; t++) {
           if (!r.bool()) continue;
           const desc = readTexDesc(r);
+          slots[t] = desc;
           if (t === 0) baseTex = desc;
           if (t === 5) r.skip(24);
         }
         const nst = r.u32();
-        for (let s = 0; s < nst; s++) if (r.bool()) { readTexDesc(r); r.u32(); }
-        b = { ...b, ...base, applyMode, baseTex };
+        const shaderSlots = [];
+        for (let s = 0; s < nst; s++) {
+          if (r.bool()) {
+            const desc = readTexDesc(r);
+            const mapId = r.u32();
+            shaderSlots.push({ desc, mapId });
+          }
+        }
+        b = { ...b, ...base, applyMode, baseTex, slots, shaderSlots };
         break;
       }
       case 'NiSourceTexture': {
@@ -744,6 +761,137 @@ function wrapCtrlTime(ctrl, elapsed) {
   return start + (((t % span) + span) % span);
 }
 
+function applyTextureClampMode(tex, clampMode = 3) {
+  if (!tex) return null;
+  // Gamebryo TexClampMode: 0 = CLAMP_S_CLAMP_T, 1 = CLAMP_S_WRAP_T, 2 = WRAP_S_CLAMP_T, 3 = WRAP_S_WRAP_T
+  const wantS = (clampMode === 2 || clampMode === 3) ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  const wantT = (clampMode === 1 || clampMode === 3) ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  if (tex.wrapS === wantS && tex.wrapT === wantT) return tex;
+  const cloned = tex.clone();
+  cloned.image = tex.image;
+  cloned.colorSpace = tex.colorSpace;
+  cloned.flipY = tex.flipY;
+  cloned.wrapS = wantS;
+  cloned.wrapT = wantT;
+  cloned.generateMipmaps = tex.generateMipmaps;
+  cloned.minFilter = tex.minFilter;
+  cloned.magFilter = tex.magFilter;
+  cloned.needsUpdate = true;
+  return cloned;
+}
+
+function makeSlotUvState(desc) {
+  const tt = desc?.texTransform;
+  return {
+    trans: tt ? new THREE.Vector2(tt.trans[0], tt.trans[1]) : new THREE.Vector2(0, 0),
+    scale: tt ? new THREE.Vector2(tt.scale[0], tt.scale[1]) : new THREE.Vector2(1, 1),
+    center: tt ? new THREE.Vector2(tt.center[0], tt.center[1]) : new THREE.Vector2(0.5, 0.5),
+    rot: tt ? tt.rot : 0,
+  };
+}
+
+let _white1x1 = null;
+function getWhite1x1() {
+  if (!_white1x1) {
+    _white1x1 = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, THREE.RGBAFormat);
+    _white1x1.needsUpdate = true;
+  }
+  return _white1x1;
+}
+
+// Exact Gamebryo NiD3DDefaultShader 3-stage VFX material:
+//   Stage 0 (BaseMap, slot 0):   MODULATE with emissive/diffuse & opacity
+//   Stage 1 (DarkMap, slot 1):   D3DTOP_MODULATE   (rgb *= t1.rgb, a *= t1.a)
+//   Stage 2 (DetailMap, slot 2): D3DTOP_MODULATE2X (rgb *= t2.rgb * 2.0, a *= t2.a)
+// With independent per-slot NiTextureTransform (center, scale, wRotate, translate) & clampMode!
+function createGamebryoMultiStageVfxMaterial({
+  color,
+  opacity,
+  isAdditive,
+  s0,
+  s1,
+  s2,
+}) {
+  const white = getWhite1x1();
+  const uniforms = {
+    uColor: { value: color.clone() },
+    uOpacity: { value: opacity },
+    uHas0: { value: 0 },
+    uHas1: { value: 0 },
+    uHas2: { value: 0 },
+    uMap0: { value: white },
+    uMap1: { value: white },
+    uMap2: { value: white },
+    uTr0: { value: s0.trans }, uSc0: { value: s0.scale }, uCt0: { value: s0.center }, uRt0: { value: s0.rot },
+    uTr1: { value: s1.trans }, uSc1: { value: s1.scale }, uCt1: { value: s1.center }, uRt1: { value: s1.rot },
+    uTr2: { value: s2.trans }, uSc2: { value: s2.scale }, uCt2: { value: s2.center }, uRt2: { value: s2.rot },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uHas0, uHas1, uHas2;
+      uniform sampler2D uMap0, uMap1, uMap2;
+      uniform vec2 uTr0, uSc0, uCt0; uniform float uRt0;
+      uniform vec2 uTr1, uSc1, uCt1; uniform float uRt1;
+      uniform vec2 uTr2, uSc2, uCt2; uniform float uRt2;
+      varying vec2 vUv;
+
+      vec2 xformUv(vec2 uv, vec2 tr, vec2 sc, vec2 ct, float rt) {
+        vec2 p = uv - ct;
+        if (abs(rt) > 1e-5) {
+          float c = cos(rt), s = sin(rt);
+          p = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+        }
+        p *= sc;
+        return p + ct + tr;
+      }
+
+      void main() {
+        vec3 rgb = uColor;
+        float a = uOpacity;
+
+        if (uHas0 > 0.5) {
+          vec4 t0 = texture2D(uMap0, xformUv(vUv, uTr0, uSc0, uCt0, uRt0));
+          rgb *= t0.rgb;
+          a *= t0.a;
+        }
+        if (uHas1 > 0.5) {
+          vec4 t1 = texture2D(uMap1, xformUv(vUv, uTr1, uSc1, uCt1, uRt1));
+          rgb *= t1.rgb;
+          a *= t1.a;
+        }
+        if (uHas2 > 0.5) {
+          vec4 t2 = texture2D(uMap2, xformUv(vUv, uTr2, uSc2, uCt2, uRt2));
+          rgb *= t2.rgb * 2.0;
+          a *= t2.a;
+        }
+
+        if (a <= 0.004) discard;
+        gl_FragColor = vec4(rgb, clamp(a, 0.0, 1.0));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: false,
+    blending: isAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
+  });
+
+  mat.userData.vfxSlots = [s0, s1, s2];
+  return mat;
+}
+
 /**
  * Instantiates a parsed NIF directly into Three.js objects in Gamebryo Z-up 1:1 coordinates.
  * @param {object} nif - Parsed NIF from parseNifBuffer()
@@ -773,20 +921,20 @@ export async function buildNifObject(nif, {
   const embeddedTexCache = new Map();
   const keepSet = keepEmbeddedNames ? new Set(keepEmbeddedNames.map((s) => s.toLowerCase())) : null;
 
-  function resolveSourceTexture(srcTex, nextHint, assignFn) {
+  function resolveSourceTexture(srcTex, nextHint, clampMode, assignFn) {
     if (!srcTex) return;
     const texFileName = srcTex.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
     const overrideUrl = resolveTexUrl ? resolveTexUrl(texFileName, nextHint, srcTex.useExternal ?? true) : null;
     if (overrideUrl) {
       texLoads.push(loadDdsTexture(overrideUrl).then((tex) => {
-        if (tex) assignFn(tex);
+        if (tex) assignFn(applyTextureClampMode(tex, clampMode));
       }));
     } else if (!srcTex.useExternal && srcTex.pixelData >= 0) {
       if (!embeddedTexCache.has(srcTex.pixelData)) {
         embeddedTexCache.set(srcTex.pixelData, decodeNiPixelData(nif.blocks[srcTex.pixelData]));
       }
       const tex = embeddedTexCache.get(srcTex.pixelData);
-      if (tex) assignFn(tex);
+      if (tex) assignFn(applyTextureClampMode(tex, clampMode));
     }
   }
 
@@ -815,6 +963,7 @@ export async function buildNifObject(nif, {
   }
 
   function registerMaterialControllers(matProp, texProp, mat, phaseOffset = 0) {
+    const vfxSlots = mat.userData?.vfxSlots || null;
     let cur = matProp?.controller ?? -1;
     while (cur >= 0 && cur < nif.blocks.length) {
       const ctrl = nif.blocks[cur];
@@ -826,7 +975,10 @@ export async function buildNifObject(nif, {
           mat.transparent = true;
           updaters.push((elapsed) => {
             const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
-            if (v !== null) mat.opacity = Math.max(0, Math.min(1, v));
+            if (v === null) return;
+            const clamped = Math.max(0, Math.min(1, v));
+            if (mat.uniforms?.uOpacity) mat.uniforms.uOpacity.value = clamped;
+            else mat.opacity = clamped;
           });
         }
       } else if (ctrl.type === 'NiMaterialColorController' && ctrl.interpolator >= 0) {
@@ -836,11 +988,14 @@ export async function buildNifObject(nif, {
           const tmpC = new THREE.Vector3();
           updaters.push((elapsed) => {
             if (evalNifVec3KeyGroup(pd.translations, wrapCtrlTime(ctrl, elapsed + phaseOffset), tmpC)) {
-              mat.color.setRGB(
-                Math.max(0, Math.min(1, tmpC.x)),
-                Math.max(0, Math.min(1, tmpC.y)),
-                Math.max(0, Math.min(1, tmpC.z)),
-              );
+              const col = mat.uniforms?.uColor ? mat.uniforms.uColor.value : mat.color;
+              if (col) {
+                col.setRGB(
+                  Math.max(0, Math.min(1, tmpC.x)),
+                  Math.max(0, Math.min(1, tmpC.y)),
+                  Math.max(0, Math.min(1, tmpC.z)),
+                );
+              }
             }
           });
         }
@@ -857,16 +1012,31 @@ export async function buildNifObject(nif, {
         const fd = ip && ip.data >= 0 ? nif.blocks[ip.data] : null;
         if (fd?.floats?.keys?.length) {
           const op = ctrl.operation;
-          updaters.push((elapsed) => {
-            if (!mat.map) return;
-            const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
-            if (v === null) return;
-            if (op === 0) mat.map.offset.x = v;
-            else if (op === 1) mat.map.offset.y = v;
-            else if (op === 2) mat.map.rotation = v;
-            else if (op === 3) mat.map.repeat.x = v;
-            else if (op === 4) mat.map.repeat.y = v;
-          });
+          const slotIdx = ctrl.texSlot ?? 0;
+          if (vfxSlots && slotIdx >= 0 && slotIdx < vfxSlots.length) {
+            const st = vfxSlots[slotIdx];
+            const rotUniform = mat.uniforms[`uRt${slotIdx}`];
+            updaters.push((elapsed) => {
+              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
+              if (v === null) return;
+              if (op === 0) st.trans.x = v;
+              else if (op === 1) st.trans.y = v;
+              else if (op === 2 && rotUniform) rotUniform.value = v;
+              else if (op === 3) st.scale.x = v;
+              else if (op === 4) st.scale.y = v;
+            });
+          } else if (slotIdx === 0) {
+            updaters.push((elapsed) => {
+              if (!mat.map) return;
+              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
+              if (v === null) return;
+              if (op === 0) mat.map.offset.x = v;
+              else if (op === 1) mat.map.offset.y = v;
+              else if (op === 2) mat.map.rotation = v;
+              else if (op === 3) mat.map.repeat.x = v;
+              else if (op === 4) mat.map.repeat.y = v;
+            });
+          }
         }
       }
       tcur = ctrl.next ?? -1;
@@ -875,6 +1045,7 @@ export async function buildNifObject(nif, {
 
   function buildParticleGroup(b, parentObj, nextHint) {
     let srcTex = null;
+    let clampMode = 3;
     let emissive = [1, 0.55, 0.2];
     let diffuse = [1, 1, 1];
     let alphaProp = null;
@@ -883,6 +1054,7 @@ export async function buildNifObject(nif, {
       if (!prop) continue;
       if (prop.type === 'NiTexturingProperty' && prop.baseTex?.source >= 0) {
         srcTex = nif.blocks[prop.baseTex.source];
+        clampMode = prop.baseTex.clampMode ?? 3;
       } else if (prop.type === 'NiMaterialProperty') {
         emissive = prop.emissive;
         diffuse = prop.diffuse;
@@ -905,6 +1077,7 @@ export async function buildNifObject(nif, {
     }
 
     // NiMeshParticleSystem (e.g. _C_Cos_Eff_Fire_WC.nif ground flame vortex rings & rising embers)
+    // Exact Gamebryo NiPSysMeshUpdateModifier rule: each mesh particle instance scales by boxEmit.radius!
     if (b.type === 'NiMeshParticleSystem' && meshUpd?.meshes?.length) {
       const tplIdx = meshUpd.meshes[0];
       const holder = new THREE.Group();
@@ -913,22 +1086,26 @@ export async function buildNifObject(nif, {
       parentObj.add(holder);
 
       const life = Math.max(0.4, boxEmit?.life || 1.33);
+      const pRadius = Math.max(0.05, boxEmit?.radius || 1.0);
       const spd = boxEmit?.speed || 0;
       const hw = (boxEmit?.width || 0) * 0.5;
       const hh = (boxEmit?.height || 0) * 0.5;
-      const count = (hw > 4 || spd > 1) ? 4 : 2;
+      const count = (hw > 4 || spd > 1) ? 5 : 2;
 
       for (let k = 0; k < count; k++) {
         const phase = (k / count) * life;
         const inst = buildNode(tplIdx, holder, nextHint, phase, true);
-        if (inst && (hw > 0.5 || spd > 0.1)) {
-          const angle = (k / count) * Math.PI * 2 + 0.7;
-          const rx = Math.cos(angle) * hw * 0.65;
-          const ry = Math.sin(angle) * hh * 0.65;
-          updaters.push((elapsed) => {
-            const age = (elapsed + phase) % life;
-            inst.position.set(rx, ry, spd * age);
-          });
+        if (inst) {
+          inst.scale.multiplyScalar(pRadius);
+          if (hw > 0.5 || spd > 0.1) {
+            const angle = (k / count) * Math.PI * 2 + 0.7;
+            const rx = Math.cos(angle) * hw * 0.65;
+            const ry = Math.sin(angle) * hh * 0.65;
+            updaters.push((elapsed) => {
+              const age = (elapsed + phase) % life;
+              inst.position.set(rx, ry, spd * age);
+            });
+          }
         }
       }
       return holder;
@@ -937,7 +1114,6 @@ export async function buildNifObject(nif, {
     // Standard sprite NiParticleSystem (e.g. _C_Cos_Eff_Fire_C.nif fire trails & sparks)
     const group = new THREE.Group();
     group.name = b.name || `psys_${b.index}`;
-    // When emitterObj points to a sibling node inside the orbiting crystal head, follow its local offset
     const emitNode = (boxEmit && boxEmit.emitterObj >= 0) ? nif.blocks[boxEmit.emitterObj] : null;
     if (emitNode && emitNode.translation && b.worldSpace) {
       group.position.set(emitNode.translation[0], emitNode.translation[1], emitNode.translation[2]);
@@ -960,7 +1136,6 @@ export async function buildNifObject(nif, {
     const fadeT = Math.max(0.08, growFade?.fadeTime || life * 0.35);
     const count = 6;
 
-    const sharedTexHolder = { map: null };
     const sprites = [];
     for (let k = 0; k < count; k++) {
       const smat = new THREE.SpriteMaterial({
@@ -983,8 +1158,7 @@ export async function buildNifObject(nif, {
       sprites.push({ sp, smat, phase: (k / count) * life, ox, oy, vx, vy, vz });
     }
 
-    resolveSourceTexture(srcTex, nextHint, (tex) => {
-      sharedTexHolder.map = tex;
+    resolveSourceTexture(srcTex, nextHint, clampMode, (tex) => {
       for (const s of sprites) {
         s.smat.map = tex;
         s.smat.needsUpdate = true;
@@ -1107,19 +1281,48 @@ export async function buildNifObject(nif, {
       const emissiveLum = Math.max(emissive[0], emissive[1], emissive[2]);
       const isUnlitVfx = !isEyeOverlay && (isAdditive || (alphaBlend && (emissiveLum > 0.25 || vcolLightingMode === 0)));
 
+      const texFileName = srcTex?.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
+
       let mat;
       if (isUnlitVfx) {
         const vfxCol = emissiveLum > 0.12
           ? new THREE.Color(emissive[0], emissive[1], emissive[2])
           : new THREE.Color(diffuse[0], diffuse[1], diffuse[2]);
-        mat = new THREE.MeshBasicMaterial({
+        const d0 = texProp?.slots?.[0] || texProp?.baseTex || null;
+        const d1 = texProp?.slots?.[1] || null;
+        const d2 = texProp?.slots?.[2] || null;
+        const s0 = makeSlotUvState(d0);
+        const s1 = makeSlotUvState(d1);
+        const s2 = makeSlotUvState(d2);
+
+        mat = createGamebryoMultiStageVfxMaterial({
           color: vfxCol,
-          side: THREE.DoubleSide,
-          transparent: true,
           opacity: alpha,
-          depthWrite: false,
-          blending: isAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
+          isAdditive,
+          s0,
+          s1,
+          s2,
         });
+        mat.name = texFileName || nextHint || name;
+
+        if (d0 && d0.source >= 0) {
+          resolveSourceTexture(nif.blocks[d0.source], nextHint, d0.clampMode ?? 3, (tex) => {
+            mat.uniforms.uMap0.value = tex;
+            mat.uniforms.uHas0.value = 1;
+          });
+        }
+        if (d1 && d1.source >= 0) {
+          resolveSourceTexture(nif.blocks[d1.source], nextHint, d1.clampMode ?? 3, (tex) => {
+            mat.uniforms.uMap1.value = tex;
+            mat.uniforms.uHas1.value = 1;
+          });
+        }
+        if (d2 && d2.source >= 0) {
+          resolveSourceTexture(nif.blocks[d2.source], nextHint, d2.clampMode ?? 3, (tex) => {
+            mat.uniforms.uMap2.value = tex;
+            mat.uniforms.uHas2.value = 1;
+          });
+        }
       } else {
         mat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(diffuse[0], diffuse[1], diffuse[2]),
@@ -1131,15 +1334,14 @@ export async function buildNifObject(nif, {
           ...(alphaTestEnabled || (alphaProp && !isEyeOverlay && !alphaBlend) ? { alphaTest: alphaThresh || 0.15 } : {}),
           ...(isEyeOverlay ? { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, depthWrite: false } : {}),
         });
+        mat.name = texFileName || nextHint || name;
+        const baseClamp = texProp?.baseTex?.clampMode ?? 3;
+        resolveSourceTexture(srcTex, nextHint, baseClamp, (tex) => {
+          mat.map = tex;
+          mat.needsUpdate = true;
+        });
       }
 
-      const texFileName = srcTex?.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
-      mat.name = texFileName || nextHint || name;
-
-      resolveSourceTexture(srcTex, nextHint, (tex) => {
-        mat.map = tex;
-        mat.needsUpdate = true;
-      });
       registerMaterialControllers(matProp, texProp, mat, phaseOffset);
 
       if (b.skin >= 0) {
