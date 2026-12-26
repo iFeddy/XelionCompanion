@@ -47,8 +47,13 @@ export class Player {
     this._bladeMeshes = [];
     this._axeMesh = null;
 
-    this.equipment = { ...STARTING.equipment, ...(character.equipment || {}) };
+    this.equipment = character.equipment ? { ...character.equipment } : { ...STARTING.equipment };
     this.inventory = Array.isArray(character.inventory) ? [...character.inventory] : [...STARTING.inventory];
+    this.fiestaEquips = character.fiestaEquips || {};
+    this.fiestaInventory = Array.isArray(character.fiestaInventory) ? character.fiestaInventory : [];
+    this.map = character.map || 'Rou';
+    this.gender = character.gender ?? 1;
+    this.hairColorName = character.hairColorName || '';
 
     this.applyOutfit();
     this.applyWeaponLook();
@@ -112,7 +117,8 @@ export class Player {
     if (kind === 'dual') {
       if (dualBladesReady(it.look?.model)) {
         const pair = attachDualBlades(this.rig, it.look);
-        if (pair) this._bladeMeshes.push(...pair);
+        if (pair?.right) this._bladeMeshes.push(pair.right);
+        if (pair?.left) this._bladeMeshes.push(pair.left);
       }
       return;
     }
@@ -280,7 +286,7 @@ export class Player {
     this.anim.update(dt, null);
 
     // Subtle glow pulse for dual blades
-    if (this._bladeMeshes.length) bladeTime(G.time);
+    if (this._bladeMeshes.length) bladeTime.value = G.time;
 
     this.root.position.set(this.pos.x, this.pos.y + this.jumpY, this.pos.z);
     this.root.rotation.y = this.rotY;

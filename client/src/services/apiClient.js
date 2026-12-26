@@ -2,7 +2,7 @@
 // and switches seamlessly to the mirror-DB Express API (server/) when USE_MOCK = false.
 import { STARTING } from '../game/data.js';
 
-export const USE_MOCK = (import.meta.env.VITE_USE_MOCK ?? 'true') !== 'false';
+export const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 const MOCK_CHARS_KEY = 'xelion-companion-mock-chars-v1';
 
 const DEFAULT_MOCK_CHARACTERS = [
@@ -111,7 +111,7 @@ export function createApiClient(state) {
       return data.characters || data;
     },
 
-    async createCharacter({ name, className = 'Fighter', look = {} }) {
+    async createCharacter({ name, classId = 1, className = 'Fighter', gender = 1, hairType = 1, hairColor = 0, faceShape = 1, look = {} }) {
       const cleanName = String(name || '').trim();
       if (cleanName.length < 2 || cleanName.length > 16) {
         throw new Error('El nombre debe tener entre 2 y 16 caracteres.');
@@ -127,7 +127,9 @@ export function createApiClient(state) {
         const created = {
           id: `char-${Date.now()}`,
           name: cleanName,
+          classId,
           className,
+          gender,
           level: 1,
           look: { hair: look.hair || null, outfit: look.outfit || null },
           equipment: { ...STARTING.equipment },
@@ -140,7 +142,7 @@ export function createApiClient(state) {
 
       return request('/api/characters', {
         method: 'POST',
-        body: JSON.stringify({ name: cleanName, className, look }),
+        body: JSON.stringify({ name: cleanName, classId, gender, hairType, hairColor, faceShape }),
       });
     },
 

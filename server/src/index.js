@@ -1,26 +1,35 @@
-// XelionCompanion — Minimal REST API connected to the isolated XelionCore mirror DB.
+// XelionCompanion — Live REST API connected directly to XelionCore's MySQL database & SHN tables.
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
 import mysql from 'mysql2/promise';
+import { loadXelionCatalog, FIESTA_EQUIP_SLOTS } from './catalog.js';
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
 const PORT = Number(process.env.PORT || 3001);
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
+const JWT_SECRET = process.env.JWT_SECRET || 'xelion-companion-local-dev-secret';
+const DATA_DIR = process.env.XELION_DATA_DIR || '/Users/fedemac/Desktop/Xelion Online/XelionCore/data';
+
+const catalog = loadXelionCatalog(DATA_DIR);
 
 const pool = mysql.createPool({
   host: process.env.DB_HOST || '127.0.0.1',
   port: Number(process.env.DB_PORT || 3306),
   user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASS || '',
-  database: process.env.DB_NAME || 'xelion_mirror',
+  password: process.env.DB_PASS ?? 'lerd',
+  database: process.env.DB_NAME || 'xelion_online',
   waitForConnections: true,
   connectionLimit: 10,
 });
+
+function md5Hex(s) {
+  return crypto.createHash('md5').update(String(s)).digest('hex');
+}
 
 function authMiddleware(req, res, next) {
   const hdr = req.headers.authorization || '';
@@ -34,60 +43,260 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// Map Fiesta equipped items to the current 3D preview rig until .nif -> .glb assets are imported
+function buildPreviewEquipment(fiestaEquips) {
+  const eq = {};
+
+  // Weapon priority: Costume RightHand (13) > RightHand (12) > LeftHand (10)
+  const wItem = fiestaEquips[13] || fiestaEquips[12] || fiestaEquips[10];
+  if (wItem) {
+    const inx = (wItem.inxName || '').toLowerCase();
+    if (inx.includes('axe')) eq.weapon = 'axe_moonreaver';
+    else if (inx.includes('dual') || inx.includes('claw') || inx.includes('dagger')) eq.weapon = 'robo_blades';
+    else if (wItem.twoHand || inx.includes('tsword')) eq.weapon = 'greatsword_flame';
+    else eq.weapon = 'sword_knight';
+  }
+
+  // Armor priority: Costume Body (8) > Body (7)
+  const body = fiestaEquips[8] || fiestaEquips[7];
+  if (body) {
+    const inx = (body.inxName || '').toLowerCase();
+    if (inx.includes('plate') || inx.includes('chain') || inx.includes('armor')) eq.armor = 'knight_plate';
+    else if (inx.includes('leather') || inx.includes('ranger')) eq.armor = 'armor_leather';
+    else eq.armor = 'traveler_tunic';
+  }
+
+  // Pants: Costume Pants (20) > Pants (19)
+  if (fiestaEquips[20] || fiestaEquips[19]) eq.pants = 'knight_greaves';
+  // Boots: Costume Boots (22) > Boots (21)
+  if (fiestaEquips[22] || fiestaEquips[21]) eq.boots = 'knight_boots';
+
+  return eq;
+}
+
+async function hydrateCharacter(row) {
+  const cls = catalog.getClass(row.nClass ?? 1);
+  const hairCol = catalog.getHairColor(row.nHairColor ?? 0);
+
+  // Load items from tItem: StorageType 8 (or 0 fallback) = Equipped, StorageType 9 = Inventory
+  const [itemRows] = await pool.query(
+    `SELECT nItemKey, nStorageType, nStorage, nItemID, nFlags
+     FROM tItem
+     WHERE nOwner = ? AND nStorageType IN (0, 8, 9)
+     ORDER BY nStorageType, nStorage`,
+    [row.nCharNo],
+  );
+
+  const fiestaEquips = {};
+  const fiestaInventory = [];
+
+  for (const ir of itemRows) {
+    const meta = catalog.getItem(ir.nItemID);
+    const enriched = {
+      itemKey: Number(ir.nItemKey),
+      itemId: Number(ir.nItemID),
+      storageType: Number(ir.nStorageType),
+      slot: Number(ir.nStorage),
+      slotLabel: FIESTA_EQUIP_SLOTS[ir.nStorage]?.label || `Slot ${ir.nStorage}`,
+      inxName: meta.inxName,
+      name: meta.name,
+      equipSlot: meta.equipSlot,
+      twoHand: meta.twoHand,
+      demandLv: meta.demandLv,
+      minAtk: meta.minAtk,
+      maxAtk: meta.maxAtk,
+      ac: meta.ac,
+      nifRef: meta.linkFile || meta.mSetNo || meta.textureFile || null,
+      iconFile: meta.iconFile,
+      iconIndex: meta.iconIndex,
+    };
+
+    if (ir.nStorageType === 8 || ir.nStorageType === 0) {
+      if (!fiestaEquips[ir.nStorage]) fiestaEquips[ir.nStorage] = enriched;
+    } else if (ir.nStorageType === 9) {
+      fiestaInventory.push(enriched);
+    }
+  }
+
+  return {
+    id: String(row.nCharNo),
+    charNo: Number(row.nCharNo),
+    slot: Number(row.nSlotNo),
+    name: row.sID,
+    level: Number(row.nLevel),
+    classId: cls.id,
+    className: cls.localName,
+    classEngName: cls.engName,
+    race: Number(row.nRace ?? 1),
+    gender: Number(row.nGender ?? 1), // 1 = Male, 0 = Female
+    hairType: Number(row.nHairType ?? 0),
+    hairColor: Number(row.nHairColor ?? 0),
+    hairColorName: hairCol.name,
+    faceShape: Number(row.nFaceShape ?? 0),
+    map: row.sLoginZone || 'Rou',
+    money: Number(row.nMoney || 0),
+    look: {
+      hair: hairCol.hex,
+      outfit: null,
+    },
+    equipment: buildPreviewEquipment(fiestaEquips),
+    fiestaEquips,
+    fiestaInventory,
+  };
+}
+
 app.get('/api/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ ok: true, db: 'connected', server: 'XelionCore Mirror' });
+    res.json({ ok: true, db: process.env.DB_NAME || 'xelion_online', server: 'XelionCore Live DB' });
   } catch (err) {
     res.status(503).json({ ok: false, db: 'disconnected', error: err.message });
   }
 });
 
-// TODO: Ajustar nombres de tablas y columnas a tu server/db/schema.sql real de XelionCore
-app.post('/api/auth/login', async (req, res) => {
-  const { username, password } = req.body || {};
-  if (!username || !password) return res.status(400).json({ error: 'Usuario y contraseña requeridos.' });
-
-  // Placeholder hasta importar schema.sql real y definir hash de contraseñas de XelionCore
-  const token = jwt.sign({ accountId: 1, username }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ token, accountId: 1, username });
+app.get('/api/catalog/hair-colors', (_req, res) => {
+  res.json({ hairColors: catalog.listHairColors() });
 });
 
-app.get('/api/characters', authMiddleware, async (_req, res) => {
-  // TODO: Consultar personajes reales + equipamiento en xelion_mirror usando req.user.accountId
-  res.json({ characters: [] });
+app.post('/api/auth/login', async (req, res) => {
+  const { username, password } = req.body || {};
+  const cleanUser = String(username || '').trim();
+  if (!cleanUser || !password) {
+    return res.status(400).json({ error: 'Usuario y contraseña requeridos.' });
+  }
+
+  try {
+    const [rows] = await pool.query(
+      'SELECT nUserNo, sUserID, sUserPW, bIsBlock, bIsDelete FROM tUser WHERE sUserID = ? LIMIT 1',
+      [cleanUser],
+    );
+    if (!rows.length) {
+      return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+    }
+
+    const user = rows[0];
+    if (user.bIsDelete) return res.status(403).json({ error: 'Cuenta eliminada.' });
+    if (user.bIsBlock) return res.status(403).json({ error: 'Cuenta bloqueada.' });
+
+    const stored = String(user.sUserPW || '').trim();
+    const valid = stored.toLowerCase() === md5Hex(password) || stored === String(password);
+    if (!valid) {
+      return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+    }
+
+    const token = jwt.sign(
+      { accountId: Number(user.nUserNo), username: user.sUserID },
+      JWT_SECRET,
+      { expiresIn: '7d' },
+    );
+
+    return res.json({
+      token,
+      accountId: Number(user.nUserNo),
+      username: user.sUserID,
+    });
+  } catch (err) {
+    console.error('[login]', err);
+    return res.status(500).json({ error: 'Error consultando la base de datos.' });
+  }
+});
+
+app.get('/api/characters', authMiddleware, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT c.nCharNo, c.sID, c.nSlotNo, c.nLevel, c.sLoginZone, c.nMoney,
+              s.nClass, s.nRace, s.nGender, s.nHairType, s.nHairColor, s.nFaceShape
+       FROM tCharacter c
+       LEFT JOIN tCharacterShape s ON s.nCharNo = c.nCharNo
+       WHERE c.nUserNo = ? AND c.bDeleted = 0
+       ORDER BY c.nSlotNo ASC, c.nCharNo ASC`,
+      [req.user.accountId],
+    );
+
+    const characters = await Promise.all(rows.map(hydrateCharacter));
+    return res.json({ characters });
+  } catch (err) {
+    console.error('[getCharacters]', err);
+    return res.status(500).json({ error: 'Error al cargar personajes de XelionCore.' });
+  }
 });
 
 app.post('/api/characters', authMiddleware, async (req, res) => {
-  const { name, className = 'Fighter', look = {} } = req.body || {};
-  if (!name || String(name).trim().length < 2) {
-    return res.status(400).json({ error: 'Nombre inválido.' });
+  const { name, classId = 1, gender = 1, hairType = 1, hairColor = 0, faceShape = 1 } = req.body || {};
+  const cleanName = String(name || '').trim();
+  if (cleanName.length < 2 || cleanName.length > 16) {
+    return res.status(400).json({ error: 'El nombre debe tener entre 2 y 16 caracteres.' });
   }
-  // TODO: Insertar personaje en xelion_mirror respetando las columnas exactas de schema.sql
-  res.status(201).json({
-    id: `char-${Date.now()}`,
-    name: String(name).trim(),
-    className,
-    level: 1,
-    look,
-    equipment: {},
-    inventory: [],
-  });
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [dup] = await conn.query('SELECT nCharNo FROM tCharacter WHERE sID = ? AND bDeleted = 0 LIMIT 1', [cleanName]);
+    if (dup.length) {
+      await conn.rollback();
+      return res.status(409).json({ error: 'Ya existe un personaje con ese nombre.' });
+    }
+
+    const [usedSlots] = await conn.query(
+      'SELECT nSlotNo FROM tCharacter WHERE nUserNo = ? AND bDeleted = 0',
+      [req.user.accountId],
+    );
+    const taken = new Set(usedSlots.map((r) => Number(r.nSlotNo)));
+    let freeSlot = -1;
+    for (let s = 0; s < 6; s++) {
+      if (!taken.has(s)) { freeSlot = s; break; }
+    }
+    if (freeSlot < 0) {
+      await conn.rollback();
+      return res.status(400).json({ error: 'Ya tenés los 6 slots ocupados.' });
+    }
+
+    const [ins] = await conn.query(
+      `INSERT INTO tCharacter (sID, nUserNo, nSlotNo, nLevel, sLoginZone)
+       VALUES (?, ?, ?, 1, 'Rou')`,
+      [cleanName, req.user.accountId, freeSlot],
+    );
+    const charNo = ins.insertId;
+
+    await conn.query(
+      `INSERT INTO tCharacterShape (nCharNo, nClass, nRace, nGender, nHairType, nHairColor, nFaceShape)
+       VALUES (?, ?, 1, ?, ?, ?, ?)`,
+      [charNo, Number(classId) || 1, Number(gender) ? 1 : 0, Number(hairType) || 1, Number(hairColor) || 0, Number(faceShape) || 1],
+    );
+
+    await conn.commit();
+
+    const [rows] = await pool.query(
+      `SELECT c.nCharNo, c.sID, c.nSlotNo, c.nLevel, c.sLoginZone, c.nMoney,
+              s.nClass, s.nRace, s.nGender, s.nHairType, s.nHairColor, s.nFaceShape
+       FROM tCharacter c
+       LEFT JOIN tCharacterShape s ON s.nCharNo = c.nCharNo
+       WHERE c.nCharNo = ?`,
+      [charNo],
+    );
+    const character = await hydrateCharacter(rows[0]);
+    return res.status(201).json(character);
+  } catch (err) {
+    await conn.rollback();
+    console.error('[createCharacter]', err);
+    return res.status(500).json({ error: 'No se pudo crear el personaje en XelionCore.' });
+  } finally {
+    conn.release();
+  }
 });
 
 app.patch('/api/characters/:id/equipment', authMiddleware, async (req, res) => {
-  const { slot, itemId } = req.body || {};
-  // TODO: Persistir cambio de equipo en la tabla de inventario/equipo de xelion_mirror
-  res.json({ ok: true, charId: req.params.id, slot, itemId });
+  // Placeholder for live equip swap in tItem (storageType 8 <-> 9)
+  res.json({ ok: true, charId: req.params.id, ...req.body });
 });
 
 app.post('/api/push/register', authMiddleware, async (req, res) => {
   const { token, platform = 'android' } = req.body || {};
   if (!token) return res.status(400).json({ error: 'Token FCM requerido.' });
-  // TODO: Guardar token FCM asociado a req.user.accountId para enviar notificaciones push
   res.json({ ok: true, platform });
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[XelionCompanion API] Escuchando en http://0.0.0.0:${PORT}`);
+  console.log(`[XelionCompanion API] Conectado a ${process.env.DB_NAME || 'xelion_online'} en http://0.0.0.0:${PORT}`);
 });

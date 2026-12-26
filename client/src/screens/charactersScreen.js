@@ -9,7 +9,14 @@ import { ITEMS } from '../game/data.js';
 import { HAIR_COLORS, OUTFIT_COLORS, tintOf } from '../game/saves.js';
 import { disposeTree } from '../title/scenery.js';
 
-const CLASSES = ['Fighter', 'Cleric', 'Archer', 'Mage', 'Trickster'];
+const CLASSES = [
+  { id: 1, label: 'Luchador (Fighter)' },
+  { id: 6, label: 'Clérigo (Cleric)' },
+  { id: 11, label: 'Arquero (Archer)' },
+  { id: 16, label: 'Mago (Mage)' },
+  { id: 21, label: 'Joker (Trickster)' },
+  { id: 26, label: 'Cruzado (Crusader)' },
+];
 
 export function createCharactersScreen({ engine, uiRoot, state, services, router }) {
   const root = new THREE.Group();
@@ -129,7 +136,7 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
             <div class="xc-selected-info">
               <div>
                 <div class="xc-char-name">${esc(current.name)}</div>
-                <div class="xc-char-meta">Nv. ${current.level} · ${esc(current.className || 'Fighter')}</div>
+                <div class="xc-char-meta">Nv. ${current.level} · ${esc(current.className || 'Fighter')} · ${current.gender === 0 ? 'Mujer' : 'Hombre'}${current.map ? ` · ${esc(current.map)}` : ''}</div>
               </div>
               <button id="xc-enter-btn" class="xc-btn xc-btn-primary">Entrar</button>
             </div>
@@ -163,7 +170,14 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
               <label class="xc-label">
                 Clase
                 <select id="xc-new-class" class="xc-input">
-                  ${CLASSES.map((cl) => `<option value="${cl}">${cl}</option>`).join('')}
+                  ${CLASSES.map((cl) => `<option value="${cl.id}">${cl.label}</option>`).join('')}
+                </select>
+              </label>
+              <label class="xc-label">
+                Género
+                <select id="xc-new-gender" class="xc-input">
+                  <option value="1">Masculino</option>
+                  <option value="0">Femenino</option>
                 </select>
               </label>
               <div class="xc-label">
@@ -252,10 +266,14 @@ export function createCharactersScreen({ engine, uiRoot, state, services, router
 
       try {
         const name = uiRoot.querySelector('#xc-new-name').value;
-        const className = uiRoot.querySelector('#xc-new-class').value;
+        const classId = Number(uiRoot.querySelector('#xc-new-class').value) || 1;
+        const gender = Number(uiRoot.querySelector('#xc-new-gender')?.value ?? 1);
+        const classObj = CLASSES.find((c) => c.id === classId) || CLASSES[0];
         const created = await services.api.createCharacter({
           name,
-          className,
+          classId,
+          className: classObj.label,
+          gender,
           look: { hair: pickedHair, outfit: pickedOutfit },
         });
         if (disposed) return;

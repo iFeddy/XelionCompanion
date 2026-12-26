@@ -33,16 +33,19 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
   }
 
   function renderHud() {
+    const realEquips = Object.values(player.fiestaEquips || {});
+    const realInv = player.fiestaInventory || [];
+
     uiRoot.innerHTML = `
       <div class="xc-room-hud">
         <div class="xc-room-top">
           <div class="xc-char-pill">
             <div class="xc-char-pill-name">${esc(player.name)}</div>
-            <div class="xc-char-pill-meta">Nv. ${player.level} · ${esc(player.className)}</div>
+            <div class="xc-char-pill-meta">Nv. ${player.level} · ${esc(player.className)} · ${esc(player.map || 'Rou')}</div>
           </div>
 
           <div class="xc-room-actions">
-            <button id="xc-btn-equip" class="xc-btn xc-btn-primary xc-btn-sm">Equipo</button>
+            <button id="xc-btn-equip" class="xc-btn xc-btn-primary xc-btn-sm">Equipo (${realEquips.length})</button>
             <button id="xc-btn-sit" class="xc-btn xc-btn-ghost xc-btn-sm">${player.sitting ? 'Pararse' : 'Sentarse'}</button>
             <button id="xc-btn-chars" class="xc-btn xc-btn-ghost xc-btn-sm">Personajes</button>
           </div>
@@ -52,12 +55,48 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
 
         <aside id="xc-equip-drawer" class="xc-drawer ${drawerOpen ? 'open' : ''}">
           <div class="xc-drawer-head">
-            <h3>Equipo e Inventario</h3>
+            <h3>Equipo real (XelionCore)</h3>
             <button id="xc-drawer-close" class="xc-btn xc-btn-ghost xc-btn-sm">✕</button>
           </div>
 
+          ${realEquips.length ? `
+            <div class="xc-drawer-section">
+              <div class="xc-drawer-label">Equipado en BD (${realEquips.length} piezas)</div>
+              <div class="xc-real-list">
+                ${realEquips.map((it) => `
+                  <div class="xc-real-item">
+                    <div class="xc-real-item-top">
+                      <strong>${esc(it.name)}</strong>
+                      <span class="xc-slot-tag">${esc(it.slotLabel)}</span>
+                    </div>
+                    <div class="xc-real-item-sub">
+                      ID #${it.itemId} · Nv.${it.demandLv}${it.nifRef ? ` · NIF: <code>${esc(it.nifRef)}</code>` : ''}
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${realInv.length ? `
+            <div class="xc-drawer-section">
+              <div class="xc-drawer-label">Inventario en BD (${realInv.length} ítems)</div>
+              <div class="xc-real-list">
+                ${realInv.map((it) => `
+                  <div class="xc-real-item">
+                    <div class="xc-real-item-top">
+                      <strong>${esc(it.name)}</strong>
+                      <span class="xc-slot-tag">Slot ${it.slot}</span>
+                    </div>
+                    <div class="xc-real-item-sub">ID #${it.itemId} · ${esc(it.inxName)}</div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
           <div class="xc-drawer-section">
-            <div class="xc-drawer-label">Equipado (tocá para quitar)</div>
+            <div class="xc-drawer-label">Vista previa 3D (rig temporal hasta importar .nif)</div>
             <div class="xc-equip-grid">
               ${EQUIP_SLOTS.map((slot) => {
                 const id = player.equipment[slot];
@@ -74,7 +113,7 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
           </div>
 
           <div class="xc-drawer-section">
-            <div class="xc-drawer-label">Inventario (tocá para equipar)</div>
+            <div class="xc-drawer-label">Probar sets/armas 3D</div>
             <div class="xc-inv-grid">
               ${player.inventory.map((id) => {
                 const it = ITEMS[id];
