@@ -64,13 +64,16 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
               <div class="xc-drawer-label">Equipado en BD (${realEquips.length} piezas)</div>
               <div class="xc-real-list">
                 ${realEquips.map((it) => `
-                  <div class="xc-real-item">
-                    <div class="xc-real-item-top">
-                      <strong>${esc(it.name)}</strong>
-                      <span class="xc-slot-tag">${esc(it.slotLabel)}</span>
-                    </div>
-                    <div class="xc-real-item-sub">
-                      ID #${it.itemId} · Nv.${it.demandLv}${it.nifRef ? ` · NIF: <code>${esc(it.nifRef)}</code>` : ''}
+                  <div class="xc-real-item xc-real-item-row">
+                    ${it.iconFile ? `<img class="xc-fiesta-icon" src="${state.apiBaseUrl}/api/icon/${encodeURIComponent(it.iconFile)}/${it.iconIndex}" alt="" />` : ''}
+                    <div class="xc-real-item-body">
+                      <div class="xc-real-item-top">
+                        <strong>${esc(it.name)}</strong>
+                        <span class="xc-slot-tag">${esc(it.slotLabel)}</span>
+                      </div>
+                      <div class="xc-real-item-sub">
+                        ID #${it.itemId} · Nv.${it.demandLv}${it.nifRef ? ` · NIF: <code>${esc(it.nifRef)}</code>` : ''}
+                      </div>
                     </div>
                   </div>
                 `).join('')}
@@ -83,12 +86,15 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
               <div class="xc-drawer-label">Inventario en BD (${realInv.length} ítems)</div>
               <div class="xc-real-list">
                 ${realInv.map((it) => `
-                  <div class="xc-real-item">
-                    <div class="xc-real-item-top">
-                      <strong>${esc(it.name)}</strong>
-                      <span class="xc-slot-tag">Slot ${it.slot}</span>
+                  <div class="xc-real-item xc-real-item-row">
+                    ${it.iconFile ? `<img class="xc-fiesta-icon" src="${state.apiBaseUrl}/api/icon/${encodeURIComponent(it.iconFile)}/${it.iconIndex}" alt="" />` : ''}
+                    <div class="xc-real-item-body">
+                      <div class="xc-real-item-top">
+                        <strong>${esc(it.name)}</strong>
+                        <span class="xc-slot-tag">Slot ${it.slot}</span>
+                      </div>
+                      <div class="xc-real-item-sub">ID #${it.itemId} · ${esc(it.inxName)}</div>
                     </div>
-                    <div class="xc-real-item-sub">ID #${it.itemId} · ${esc(it.inxName)}</div>
                   </div>
                 `).join('')}
               </div>

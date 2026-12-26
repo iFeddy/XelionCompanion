@@ -1,11 +1,14 @@
 // XelionCompanion — Live REST API connected directly to XelionCore's MySQL database & SHN tables.
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
 import mysql from 'mysql2/promise';
 import { loadXelionCatalog, FIESTA_EQUIP_SLOTS } from './catalog.js';
+import { decodeDDS, cropRGBA, encodePNG } from './dds.js';
 
 const app = express();
 app.use(cors());
@@ -14,6 +17,19 @@ app.use(express.json());
 const PORT = Number(process.env.PORT || 3001);
 const JWT_SECRET = process.env.JWT_SECRET || 'xelion-companion-local-dev-secret';
 const DATA_DIR = process.env.XELION_DATA_DIR || '/Users/fedemac/Desktop/Xelion Online/XelionCore/data';
+const CLIENT_DIR = process.env.XELION_CLIENT_DIR || '/Volumes/Barrucada/Juegos/XelionOnline';
+const ICON_DIR = path.join(CLIENT_DIR, 'resmenu', 'Icon');
+
+const iconAtlasCache = new Map();
+const iconPngCache = new Map();
+
+function findFileCaseInsensitive(dir, name) {
+  if (!fs.existsSync(dir)) return null;
+  const target = name.toLowerCase();
+  const entries = fs.readdirSync(dir);
+  const hit = entries.find((e) => e.toLowerCase() === target);
+  return hit ? path.join(dir, hit) : null;
+}
 
 const catalog = loadXelionCatalog(DATA_DIR);
 
@@ -156,6 +172,49 @@ app.get('/api/health', async (_req, res) => {
 
 app.get('/api/catalog/hair-colors', (_req, res) => {
   res.json({ hairColors: catalog.listHairColors() });
+});
+
+app.get('/api/icon/:file/:index', (req, res) => {
+  const file = String(req.params.file || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const idx = Number(req.params.index);
+  if (!file || !Number.isInteger(idx) || idx < 0 || idx > 255) {
+    return res.status(400).end();
+  }
+
+  const cacheKey = `${file.toLowerCase()}:${idx}`;
+  if (iconPngCache.has(cacheKey)) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(iconPngCache.get(cacheKey));
+  }
+
+  try {
+    const atlasKey = file.toLowerCase();
+    let atlas = iconAtlasCache.get(atlasKey);
+    if (!atlas) {
+      const fullPath = findFileCaseInsensitive(ICON_DIR, `${file}.dds`);
+      if (!fullPath) return res.status(404).end();
+      atlas = decodeDDS(fs.readFileSync(fullPath));
+      iconAtlasCache.set(atlasKey, atlas);
+    }
+
+    const cell = atlas.width >= 512 ? 64 : 32;
+    const cols = Math.floor(atlas.width / cell);
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    if ((row + 1) * cell > atlas.height) return res.status(404).end();
+
+    const cropped = cropRGBA(atlas.rgba, atlas.width, col * cell, row * cell, cell, cell);
+    const png = encodePNG(cell, cell, cropped);
+    iconPngCache.set(cacheKey, png);
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(png);
+  } catch (err) {
+    console.warn('[icon]', file, idx, err.message);
+    return res.status(500).end();
+  }
 });
 
 app.post('/api/auth/login', async (req, res) => {

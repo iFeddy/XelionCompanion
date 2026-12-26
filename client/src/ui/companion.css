@@ -510,3 +510,24 @@ html, body {
   color: var(--gold);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+
+.xc-real-item-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.xc-real-item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.xc-fiesta-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  border: 1px solid rgba(230, 185, 92, 0.35);
+  background: rgba(0, 0, 0, 0.35);
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
