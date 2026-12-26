@@ -1,9 +1,8 @@
 // Static 2D colliders (circles + oriented boxes on the XZ plane) and a nav grid with A*
 import { clamp } from '../core/utils.js';
-import { WORLD } from './layout.js';
 
 export class Colliders {
-  constructor(playable = WORLD.playable) {
+  constructor(playable = 6) {
     this.playable = playable;  // hard clamp for entities (half extent of the walkable square)
     this.circles = [];
     this.boxes = [];
@@ -93,7 +92,7 @@ export class Colliders {
 export class NavGrid {
   constructor(terrain, colliders, cellSize = 1) {
     this.cs = cellSize;
-    const size = terrain.size || WORLD.size;
+    const size = terrain.size || colliders.playable * 2;
     this.n = Math.ceil(size / cellSize);
     this.half = size / 2;
     this.walk = new Uint8Array(this.n * this.n);

@@ -9,7 +9,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { setMaxAnisotropy } from './textures.js';
 
 export class Engine {
-  constructor(canvas, { shadows = true, bloom = true } = {}) {
+  constructor(canvas, { shadows = true, bloom = false } = {}) {
     this.canvas = canvas;
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -41,9 +41,9 @@ export class Engine {
     this.hemi = hemi;
     const sun = new THREE.DirectionalLight(0xfff1d6, 2.6);
     sun.castShadow = shadows;
-    sun.shadow.mapSize.set(4096, 4096);
+    sun.shadow.mapSize.set(1024, 1024);
     const sc = sun.shadow.camera;
-    sc.left = -55; sc.right = 55; sc.top = 55; sc.bottom = -55; sc.near = 1; sc.far = 260;
+    sc.left = -12; sc.right = 12; sc.top = 12; sc.bottom = -12; sc.near = 1; sc.far = 60;
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 0.035;
     sun.shadow.radius = 3;
@@ -84,10 +84,10 @@ export class Engine {
 
   setShadowFocus(pos) {
     // keep a stable texel grid to avoid shimmering
-    const texel = 110 / 4096;
+    const texel = 24 / 1024;
     const fx = Math.round(pos.x / texel) * texel, fz = Math.round(pos.z / texel) * texel;
     this.sun.target.position.set(fx, pos.y, fz);
-    this.sun.position.set(fx + this.sunDir.x * 120, pos.y + this.sunDir.y * 120, fz + this.sunDir.z * 120);
+    this.sun.position.set(fx + this.sunDir.x * 24, pos.y + this.sunDir.y * 24, fz + this.sunDir.z * 24);
   }
 
   resize() {
