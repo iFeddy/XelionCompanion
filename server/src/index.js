@@ -242,7 +242,11 @@ async function hydrateCharacter(row) {
     },
     boots: {
       setNifUrl: fiestaEquips[22]?.setNifUrl || fiestaEquips[21]?.setNifUrl || null,
-      texUrl: fiestaEquips[22]?.textureUrl || fiestaEquips[21]?.textureUrl || findClientAsset('Shoes', 'dds', ctx),
+      texUrl: fiestaEquips[22]?.textureUrl
+        || fiestaEquips[21]?.textureUrl
+        || findClientAsset('Shoes', 'dds', ctx)
+        || findClientAsset('Bushoes', 'dds', ctx)
+        || findClientAsset('Body', 'dds', ctx),
     },
     rightHand: mainWeapon?.linkNifUrl || null,
     leftHand: (fiestaEquips[11] || fiestaEquips[10])?.linkNifUrl || null,

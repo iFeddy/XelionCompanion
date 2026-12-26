@@ -209,7 +209,17 @@ export function parseKfBuffer(arrayBuffer) {
 
 // Uniform cubic B-spline evaluation (degree 3) over compact Int16 control points
 function evalCompactBSpline(compactPts, handle, numCtrl, dim, offset, halfRange, uNorm, out) {
-  if (handle === 0xffffffff || numCtrl < 4) return false;
+  if (
+    handle === 0xffff ||
+    handle === 0xffffffff ||
+    numCtrl < 4 ||
+    !compactPts ||
+    handle + numCtrl * dim > compactPts.length ||
+    isInvalid(offset) ||
+    isInvalid(halfRange)
+  ) {
+    return false;
+  }
   const maxSeg = numCtrl - 3;
   const s = Math.max(0, Math.min(maxSeg - 1e-6, uNorm * maxSeg));
   const i0 = Math.floor(s);
