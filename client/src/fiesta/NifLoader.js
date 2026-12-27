@@ -957,6 +957,76 @@ function detRand(seed) {
   return x - Math.floor(x);
 }
 
+// Exact Fiesta.bin Pass1 Outline shader (shader/Skinning.fx FxSkinningBaseMapWithOutLine @ offset 28444..30024 + PgLine.vsh):
+//   - Extrudes vertices along normal by 0.10 NIF units (DEF c72.z = 0.1f @ byte 30020)
+//   - Renders backfaces (D3DCULL_CCW -> THREE.BackSide) with black ink color (c72.w = 0.0f)
+//   - Samples BaseSampler alpha (ps_1_1 @ byte 28584) so alpha-cutout hair, wings, and clothes keep exact contours!
+const FIESTA_OUTLINE_NIF_WIDTH = 0.105;
+
+function createFiestaOutlineMaterial({
+  outlineWidth = FIESTA_OUTLINE_NIF_WIDTH,
+  alphaTest = 0.15,
+  opacity = 1.0,
+} = {}) {
+  const white = getWhite1x1();
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uOutlineWidth: { value: outlineWidth },
+      uColor: { value: new THREE.Color(0x050408) },
+      uOpacity: { value: opacity },
+      uAlphaTest: { value: alphaTest },
+      uHasMap: { value: 0 },
+      uMap: { value: white },
+    },
+    vertexShader: `
+      uniform float uOutlineWidth;
+      varying vec2 vUv;
+      #include <common>
+      #include <skinning_pars_vertex>
+      void main() {
+        vUv = uv;
+        #include <beginnormal_vertex>
+        #include <skinnormal_vertex>
+        #include <begin_vertex>
+        #include <skinning_vertex>
+        vec3 n = length(objectNormal) > 1e-5 ? normalize(objectNormal) : vec3(0.0);
+        transformed += n * uOutlineWidth;
+        #include <project_vertex>
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uAlphaTest;
+      uniform float uHasMap;
+      uniform sampler2D uMap;
+      varying vec2 vUv;
+      void main() {
+        if (uHasMap > 0.5) {
+          float texA = texture2D(uMap, vUv).a;
+          if (texA < uAlphaTest) discard;
+        }
+        gl_FragColor = vec4(uColor, uOpacity);
+      }
+    `,
+    side: THREE.BackSide,
+    transparent: opacity < 0.99,
+    depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+}
+
+function nodeHasEfExtraData(nif, b) {
+  for (const ei of b.extraData || []) {
+    const ed = nif.blocks[ei];
+    if (ed && typeof ed.name === 'string' && /#EF/i.test(ed.name)) return true;
+    if (ed && typeof ed.value === 'string' && /#EF|NOOUTLINE/i.test(ed.value)) return true;
+  }
+  return false;
+}
+
 /**
  * Instantiates a parsed NIF directly into Three.js objects in Gamebryo Z-up 1:1 coordinates.
  * @param {object} nif - Parsed NIF from parseNifBuffer()
@@ -965,6 +1035,7 @@ function detRand(seed) {
  * @param {object}   [opts.externalBones] - map of boneName -> THREE.Bone (for grafting set%03d.nif onto base skeleton!)
  * @param {boolean}  [opts.onlyLod0=true] - skip LOD1 / LOD2 subtrees
  * @param {string}   [opts.onlyPart=null] - if set ('body'|'leg'|'shoes'), only instantiate that LOD0 part mesh
+ * @param {boolean}  [opts.enableOutline=false] - attach official Fiesta Pass1 cartoon outline (respecting NOOUTLINE / #EF)
  */
 export async function buildNifObject(nif, {
   resolveTexUrl = null,
@@ -973,6 +1044,7 @@ export async function buildNifObject(nif, {
   onlyPart = null,
   skipEmbeddedHead = false,
   keepEmbeddedNames = null,
+  enableOutline = false,
 } = {}) {
   const root = new THREE.Group();
   const boneByName = {};
@@ -1381,13 +1453,15 @@ export async function buildNifObject(nif, {
     return emitterMarker;
   }
 
-  function buildNode(blockIdx, parentObj, partHint = '', phaseOffset = 0, ignoreAppCulled = false, particleLife = 0) {
+  function buildNode(blockIdx, parentObj, partHint = '', phaseOffset = 0, ignoreAppCulled = false, particleLife = 0, noOutline = false) {
     if (blockIdx < 0 || blockIdx >= nif.blocks.length) return null;
     const b = nif.blocks[blockIdx];
     if (!b || !b.translation) return null;
     const name = b.name || '';
     const nextHint = /^(Body|Leg|Shoes|EyeShape|Face)/i.test(name) ? name.toLowerCase() : partHint;
     const isEyeNode = name === 'EyeShape' || nextHint === 'eyeshape';
+    // Exact Fiesta.bin Find_EF_ExtraData @ 0x643540: skip outline on NOOUTLINE subtrees & #EF extra data nodes!
+    const nextNoOutline = noOutline || /^NOOUTLINE$/i.test(name) || particleLife > 0 || nodeHasEfExtraData(nif, b);
 
     // Skip invisible 3DS Max bone visualization helpers, weapon trail planes, cameras/lights, and LOD1/LOD2
     if (b.type === 'NiCamera' || b.type === 'NiPointLight' || b.type === 'NiDirectionalLight' || b.type === 'NiAmbientLight' || b.type === 'NiSpotLight' || b.type === 'NiTextureEffect') return null;
@@ -1468,6 +1542,12 @@ export async function buildNifObject(nif, {
       const isUnlitVfx = !isEyeOverlay && (isAdditive || (alphaBlend && (emissiveLum > 0.25 || vcolLightingMode === 0)));
 
       const texFileName = srcTex?.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
+      const wantOutline = enableOutline
+        && !nextNoOutline
+        && !isUnlitVfx
+        && !isEyeOverlay
+        && alpha >= 0.5;
+      let outlineMat = null;
 
       let mat;
       if (isUnlitVfx) {
@@ -1510,6 +1590,7 @@ export async function buildNifObject(nif, {
           }, true);
         }
       } else {
+        const cutoff = (alphaTestEnabled || (alphaProp && !isEyeOverlay && !alphaBlend)) ? (alphaThresh || 0.15) : 0;
         mat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(diffuse[0], diffuse[1], diffuse[2]),
           roughness: 0.78,
@@ -1517,19 +1598,34 @@ export async function buildNifObject(nif, {
           side: THREE.DoubleSide,
           transparent: alpha < 0.99 || isEyeOverlay || (alphaBlend && !alphaTestEnabled),
           opacity: alpha,
-          ...(alphaTestEnabled || (alphaProp && !isEyeOverlay && !alphaBlend) ? { alphaTest: alphaThresh || 0.15 } : {}),
+          ...(cutoff > 0 ? { alphaTest: cutoff } : {}),
           ...(isEyeOverlay ? { polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, depthWrite: false } : {}),
         });
         mat.name = texFileName || nextHint || name;
+
+        if (wantOutline) {
+          const localScale = (b.skin >= 0) ? 1.0 : Math.max(0.1, b.scale || 1.0);
+          outlineMat = createFiestaOutlineMaterial({
+            outlineWidth: FIESTA_OUTLINE_NIF_WIDTH / localScale,
+            alphaTest: cutoff > 0 ? cutoff : 0.1,
+            opacity: alpha,
+          });
+        }
+
         const baseClamp = texProp?.baseTex?.clampMode ?? 3;
         resolveSourceTexture(srcTex, nextHint, baseClamp, (tex) => {
           mat.map = tex;
           mat.needsUpdate = true;
+          if (outlineMat) {
+            outlineMat.uniforms.uMap.value = tex;
+            outlineMat.uniforms.uHasMap.value = 1;
+          }
         });
       }
 
       registerMaterialControllers(matProp, texProp, mat, phaseOffset, particleLife);
 
+      let outlineMesh = null;
       if (b.skin >= 0) {
         const skinInst = nif.blocks[b.skin];
         const skinData = skinInst && skinInst.data >= 0 ? nif.blocks[skinInst.data] : null;
@@ -1568,7 +1664,14 @@ export async function buildNifObject(nif, {
 
           obj = new THREE.SkinnedMesh(geo, mat);
           obj.frustumCulled = false;
-          pendingSkins.push({ mesh: obj, skinInst, skinData });
+          if (outlineMat) {
+            outlineMesh = new THREE.SkinnedMesh(geo, outlineMat);
+            outlineMesh.name = `${name || nextHint || `mesh_${blockIdx}`}_outline`;
+            outlineMesh.frustumCulled = false;
+            outlineMesh.castShadow = false;
+            outlineMesh.receiveShadow = false;
+          }
+          pendingSkins.push({ mesh: obj, outlineMesh, skinInst, skinData });
         } else {
           obj = new THREE.Mesh(geo, mat);
         }
@@ -1584,7 +1687,17 @@ export async function buildNifObject(nif, {
       if (!obj.isSkinnedMesh) {
         applyNifTransform(obj, b);
         if (b.controller >= 0) registerTransformControllers(b.controller, obj, phaseOffset, particleLife);
+        if (outlineMat) {
+          outlineMesh = new THREE.Mesh(geo, outlineMat);
+          outlineMesh.name = `${obj.name}_outline`;
+          outlineMesh.castShadow = false;
+          outlineMesh.receiveShadow = false;
+          obj.add(outlineMesh);
+        }
+      } else if (outlineMesh) {
+        parentObj.add(outlineMesh);
       }
+      if (outlineMesh) obj.userData.outlineMesh = outlineMesh;
       parentObj.add(obj);
       meshes.push(obj);
       return obj;
@@ -1621,16 +1734,16 @@ export async function buildNifObject(nif, {
         }
         childIds = [b.children[bestIdx]];
       }
-      for (const ci of childIds) buildNode(ci, obj, nextHint, phaseOffset, ignoreAppCulled, particleLife);
+      for (const ci of childIds) buildNode(ci, obj, nextHint, phaseOffset, ignoreAppCulled, particleLife, nextNoOutline);
     }
     return obj;
   }
 
   for (const rIdx of nif.roots) buildNode(rIdx, root, '');
 
-  // Bind every SkinnedMesh using exact NIF NiSkinData boneInverses + Identity bindMatrix!
+  // Bind every SkinnedMesh (+ its Pass1 outline SkinnedMesh) using exact NIF NiSkinData boneInverses + Identity bindMatrix!
   const targetBones = externalBones || boneByName;
-  for (const { mesh, skinInst, skinData } of pendingSkins) {
+  for (const { mesh, outlineMesh, skinInst, skinData } of pendingSkins) {
     const bones = [];
     const inverses = [];
     for (let bi = 0; bi < skinInst.bones.length; bi++) {
@@ -1644,7 +1757,9 @@ export async function buildNifObject(nif, {
     }
     if (bones.length) {
       const skel = new THREE.Skeleton(bones, inverses);
-      mesh.bind(skel, new THREE.Matrix4());
+      const ident = new THREE.Matrix4();
+      mesh.bind(skel, ident);
+      if (outlineMesh) outlineMesh.bind(skel, ident);
     }
   }
 

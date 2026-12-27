@@ -202,6 +202,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
   const base = await buildNifObject(baseNif, {
     skipEmbeddedHead: true,
     keepEmbeddedNames,
+    enableOutline: true,
     resolveTexUrl: (texFileName, part, useExternal) => {
       if (part === 'eyeshape' || /eyeshape/i.test(texFileName)) return fullUrl(fr.face?.eyeTexUrl);
       if (/^face/i.test(part)) return fullUrl(fr.face?.texUrl);
@@ -237,6 +238,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     const partObj = await buildNifObject(setNif, {
       externalBones: base.boneByName,
       onlyPart: partKey,
+      enableOutline: true,
       resolveTexUrl: (texFileName, _part, useExternal) => {
         if (texUrl) return fullUrl(texUrl);
         return useExternal ? defaultTexResolver(texFileName) : null;
@@ -247,6 +249,10 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     for (const m of partObj.meshes) {
       m.removeFromParent();
       base.root.add(m);
+      if (m.userData.outlineMesh) {
+        m.userData.outlineMesh.removeFromParent();
+        base.root.add(m.userData.outlineMesh);
+      }
       out.push(m);
     }
     return out;
@@ -310,6 +316,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     const faceNif = await fetchNif(fullUrl(fr.face.nifUrl));
     if (faceNif) {
       const faceObj = await buildNifObject(faceNif, {
+        enableOutline: true,
         resolveTexUrl: (texFileName, part) => {
           if (part === 'eyeshape' || /eyeshape/i.test(texFileName)) return fullUrl(fr.face.eyeTexUrl);
           return fullUrl(fr.face.texUrl) || defaultTexResolver(texFileName);
@@ -365,16 +372,22 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     if (hp.isSkinned) {
       const hObj = await buildNifObject(hNif, {
         externalBones: base.boneByName,
+        enableOutline: true,
         resolveTexUrl: (texFileName) => fullUrl(hp.texUrl) || defaultTexResolver(texFileName),
       });
       tintHairMeshes(hObj.meshes);
       for (const m of hObj.meshes) {
         m.removeFromParent();
         base.root.add(m);
+        if (m.userData.outlineMesh) {
+          m.userData.outlineMesh.removeFromParent();
+          base.root.add(m.userData.outlineMesh);
+        }
         if (hairRootsByPart[hp.part]) hairRootsByPart[hp.part].push(m);
       }
     } else if (effectiveHairLink) {
       const hObj = await buildNifObject(hNif, {
+        enableOutline: true,
         resolveTexUrl: (texFileName) => fullUrl(hp.texUrl) || defaultTexResolver(texFileName),
       });
       tintHairMeshes(hObj.meshes);
@@ -384,11 +397,12 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
   }
 
   // 4. Attach Weapons, Accessories, Minimon (Left / Right shoulder pets), and Costume Effects (Fire Crystal!)
-  const attachItemNif = async (bone, itemDef, { hideSideNode = null, isCharAsset = false } = {}) => {
+  const attachItemNif = async (bone, itemDef, { hideSideNode = null, isCharAsset = false, enableOutline = true } = {}) => {
     if (!bone || !itemDef?.nifUrl) return null;
     const nif = await fetchNif(fullUrl(itemDef.nifUrl));
     if (!nif) return null;
     const obj = await buildNifObject(nif, {
+      enableOutline,
       resolveTexUrl: (texFileName, _part, useExternal) => {
         if (itemDef.texUrl) return fullUrl(itemDef.texUrl);
         if (!useExternal) return null;
@@ -425,7 +439,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     for (const att of effectDef.attachments) {
       const targetBone = base.boneByName[att.boneName]
         || (att.boneName === 'World_Cos' ? base.root : base.boneByName['Chest']);
-      const r = await attachItemNif(targetBone, att, { isCharAsset: true });
+      const r = await attachItemNif(targetBone, att, { isCharAsset: true, enableOutline: false });
       if (r) roots.push(r);
     }
     return roots;
@@ -479,6 +493,11 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
   // Switch between full 1:1 XelionCore Vanity/Style layer vs Classic base layer
   let showVanity = Boolean(fr.hasVanity);
 
+  const setObjVisible = (o, v) => {
+    o.visible = v;
+    if (o.userData?.outlineMesh) o.userData.outlineMesh.visible = v;
+  };
+
   const applyLayerVisibility = (useVanity) => {
     showVanity = useVanity;
     const active = (useVanity && vanityLayer) ? vanityLayer : classicLayer;
@@ -486,18 +505,23 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
 
     if (inactive) {
       for (const partKey of ['body', 'leg', 'shoes']) {
-        for (const m of inactive[partKey]) m.visible = false;
+        for (const m of inactive[partKey]) setObjVisible(m, false);
       }
     }
 
     for (const partKey of ['body', 'leg', 'shoes']) {
       const hasGrafted = active[partKey].length > 0;
-      for (const m of active[partKey]) m.visible = true;
+      for (const m of active[partKey]) setObjVisible(m, true);
       for (const bm of baseParts[partKey]) {
-        bm.visible = !hasGrafted;
+        setObjVisible(bm, !hasGrafted);
         if (!hasGrafted) {
-          bm.material.map = active.baseTex[partKey] || origBaseMaps.get(bm) || null;
+          const nextMap = active.baseTex[partKey] || origBaseMaps.get(bm) || null;
+          bm.material.map = nextMap;
           bm.material.needsUpdate = true;
+          if (bm.userData?.outlineMesh?.material?.uniforms) {
+            bm.userData.outlineMesh.material.uniforms.uMap.value = nextMap;
+            bm.userData.outlineMesh.material.uniforms.uHasMap.value = nextMap ? 1 : 0;
+          }
         }
       }
     }
@@ -523,7 +547,7 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     const hiddenHair = resolveHiddenHairParts(activeHatDef, activeHatRoot);
     for (const [partKey, list] of Object.entries(hairRootsByPart)) {
       const vis = !hiddenHair.has(partKey);
-      for (const hr of list) hr.visible = vis;
+      for (const hr of list) setObjVisible(hr, vis);
     }
   };
 
