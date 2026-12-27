@@ -396,32 +396,56 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     }
   }
 
-  // 4. Attach Weapons, Accessories, Minimon (Left / Right shoulder pets), and Costume Effects (Fire Crystal!)
-  const attachItemNif = async (bone, itemDef, { hideSideNode = null, isCharAsset = false, enableOutline = true } = {}) => {
+  // 4. Attach Weapons (+5..+12 WUP01/WUP02 upgrade glow!), Armor Dummies (DummyType 1..29), Accessories, Minimon, and Costume Effects
+  const isNodeUnderHiddenAncestor = (node, stopRoot) => {
+    let cur = node;
+    while (cur && cur !== stopRoot) {
+      if (!cur.visible) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const attachItemNif = async (bone, itemDef, { hideSideNode = null, assetRoot = 'resitem', enableOutline = true } = {}) => {
     if (!bone || !itemDef?.nifUrl) return null;
     const nif = await fetchNif(fullUrl(itemDef.nifUrl));
     if (!nif) return null;
+    const effectiveHide = hideSideNode ?? itemDef.hideSideNode ?? null;
     const obj = await buildNifObject(nif, {
       enableOutline,
       resolveTexUrl: (texFileName, _part, useExternal) => {
         if (itemDef.texUrl) return fullUrl(itemDef.texUrl);
         if (!useExternal) return null;
-        return isCharAsset
-          ? defaultTexResolver(texFileName)
-          : fullUrl(`/api/res/resitem/${encodeURIComponent(texFileName)}`);
+        if (assetRoot === 'reschar') return defaultTexResolver(texFileName);
+        if (assetRoot === 'reseffect') return fullUrl(`/api/res/reseffect/${encodeURIComponent(texFileName)}`);
+        return fullUrl(`/api/res/resitem/${encodeURIComponent(texFileName)}`);
       },
     });
-    if (hideSideNode && obj.boneByName[hideSideNode]) {
-      obj.boneByName[hideSideNode].visible = false;
+    if (effectiveHide && obj.boneByName[effectiveHide]) {
+      obj.boneByName[effectiveHide].visible = false;
     }
+
+    // Exact Fiesta.bin.asm @ 0x658fad..0x659076: attach reseffect/ItemEffect%03d.nif onto active WUP01 / WUP02 weapon nodes!
+    if (itemDef.upgradeEffectUrl) {
+      const wupNodes = [];
+      for (const [bName, bNode] of Object.entries(obj.boneByName)) {
+        if (/^WUP0[12]$/i.test(bName) && !isNodeUnderHiddenAncestor(bNode, obj.root)) {
+          wupNodes.push(bNode);
+        }
+      }
+      const targets = wupNodes.length > 0 ? wupNodes : [obj.root];
+      for (const wupTarget of targets) {
+        await attachItemNif(wupTarget, { nifUrl: itemDef.upgradeEffectUrl }, { assetRoot: 'reseffect', enableOutline: false });
+      }
+    }
+
     bone.add(obj.root);
     registerNifObjUpdater(obj);
     return obj.root;
   };
 
   const attachLayeredItem = async (bone, vanityDef, classicDef, opts = {}) => {
-    const same = (vanityDef?.nifUrl || null) === (classicDef?.nifUrl || null)
-      && (vanityDef?.texUrl || null) === (classicDef?.texUrl || null);
+    const same = JSON.stringify(vanityDef || null) === JSON.stringify(classicDef || null);
     if (same) {
       const r = await attachItemNif(bone, vanityDef, opts);
       return { vanityRoot: r, classicRoot: r };
@@ -433,16 +457,23 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     return { vanityRoot, classicRoot };
   };
 
-  const attachEffectSet = async (effectDef) => {
-    if (!effectDef?.attachments?.length) return [];
-    const roots = [];
-    for (const att of effectDef.attachments) {
-      const targetBone = base.boneByName[att.boneName]
-        || (att.boneName === 'World_Cos' ? base.root : base.boneByName['Chest']);
-      const r = await attachItemNif(targetBone, att, { isCharAsset: true, enableOutline: false });
-      if (r) roots.push(r);
-    }
-    return roots;
+  const resolveDummyBone = (boneName) => {
+    if (boneName === 'HairLink') return effectiveHairLink;
+    if (boneName === 'HatAcc') return base.boneByName['HatAcc'] || effectiveHairLink;
+    if (boneName === 'World_Cos' || boneName === 'World') return base.root;
+    return base.boneByName[boneName] || base.boneByName['Chest'] || base.root;
+  };
+
+  const attachDummySet = async (attachments, { enableOutline = false } = {}) => {
+    if (!attachments?.length) return [];
+    const roots = await Promise.all(
+      attachments.map((att) => attachItemNif(resolveDummyBone(att.boneName), att, {
+        hideSideNode: att.hideSideNode || null,
+        assetRoot: 'reschar',
+        enableOutline,
+      })),
+    );
+    return roots.filter(Boolean);
   };
 
   const vAcc = fr.accessories || {};
@@ -450,7 +481,19 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
   const mm = fr.minimon || {};
   const eff = fr.cosEffect || {};
   const chestBone = base.boneByName['Chest'] || base.boneByName['Bip01 Spine1'];
+  // Exact Fiesta.bin.asm @ 0x657290: Weapon (parent=Bip01 R Hand) & Shield (parent=Bip01 L Hand)
+  const weaponBone = base.boneByName['Weapon'] || base.boneByName['RightHand'];
+  const shieldBone = base.boneByName['Shield'] || base.boneByName['LeftHand'];
 
+  const vWeapons = fr.weapons?.vanity || {
+    right: fr.rightHand ? { nifUrl: fr.rightHand } : null,
+    left: fr.leftHand ? { nifUrl: fr.leftHand } : null,
+  };
+  const cWeapons = fr.weapons?.classic || vWeapons;
+
+  const vOutfitDummies = fr.vanityOutfit?.dummies || [];
+  const cOutfitDummies = fr.classicOutfit?.dummies || [];
+  const sameOutfitDummies = JSON.stringify(vOutfitDummies) === JSON.stringify(cOutfitDummies);
   const sameEffect = JSON.stringify(eff.vanity || null) === JSON.stringify(eff.classic || null);
 
   const [
@@ -461,6 +504,10 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     tailLayer,
     minimonLeftLayer,
     minimonRightLayer,
+    rightWeaponLayer,
+    leftWeaponLayer,
+    vanityDummyRoots,
+    classicDummyRoots,
     vanityEffectRoots,
     classicEffectRoots,
   ] = await Promise.all([
@@ -471,13 +518,25 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
     attachLayeredItem(base.boneByName['Tail'], vAcc.tail, cAcc.tail),
     attachLayeredItem(chestBone, mm.vanityLeft, mm.classicLeft, { hideSideNode: 'Right' }),
     attachLayeredItem(chestBone, mm.vanityRight, mm.classicRight, { hideSideNode: 'Left' }),
-    attachEffectSet(eff.vanity),
-    sameEffect ? Promise.resolve(null) : attachEffectSet(eff.classic),
-    attachItemNif(base.boneByName['RightHand'], fr.rightHand ? { nifUrl: fr.rightHand } : null),
-    attachItemNif(base.boneByName['LeftHand'], fr.leftHand ? { nifUrl: fr.leftHand } : null),
+    attachLayeredItem(weaponBone, vWeapons.right, cWeapons.right),
+    attachLayeredItem(shieldBone, vWeapons.left, cWeapons.left),
+    attachDummySet(vOutfitDummies, { enableOutline: true }),
+    sameOutfitDummies ? Promise.resolve(null) : attachDummySet(cOutfitDummies, { enableOutline: true }),
+    attachDummySet(eff.vanity?.attachments, { enableOutline: false }),
+    sameEffect ? Promise.resolve(null) : attachDummySet(eff.classic?.attachments, { enableOutline: false }),
   ]);
 
-  const layeredPairs = [hatLayer, eyeLayer, mouthLayer, backLayer, tailLayer, minimonLeftLayer, minimonRightLayer];
+  const layeredPairs = [
+    hatLayer,
+    eyeLayer,
+    mouthLayer,
+    backLayer,
+    tailLayer,
+    minimonLeftLayer,
+    minimonRightLayer,
+    rightWeaponLayer,
+    leftWeaponLayer,
+  ];
 
   const resolveHiddenHairParts = (hatDef, hatObj) => {
     if (!hatObj || !hatDef) return new Set();
@@ -533,6 +592,13 @@ export async function buildFiestaCharacter(character, apiBaseUrl = 'http://local
         if (pair.vanityRoot) pair.vanityRoot.visible = useVanity;
         if (pair.classicRoot) pair.classicRoot.visible = !useVanity;
       }
+    }
+
+    if (sameOutfitDummies) {
+      for (const r of vanityDummyRoots) setObjVisible(r, true);
+    } else {
+      for (const r of vanityDummyRoots) setObjVisible(r, useVanity);
+      for (const r of (classicDummyRoots || [])) setObjVisible(r, !useVanity);
     }
 
     if (sameEffect) {

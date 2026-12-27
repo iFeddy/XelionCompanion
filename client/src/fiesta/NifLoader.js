@@ -208,6 +208,9 @@ export function parseNifBuffer(arrayBuffer) {
       case 'NiNode':
         b = { ...b, ...readNiAVObject(r), children: r.refs(), effects: r.refs() };
         break;
+      case 'NiSortAdjustNode':
+        b = { ...b, ...readNiAVObject(r), children: r.refs(), effects: r.refs(), sortingMode: r.u32() };
+        break;
       case 'NiBillboardNode':
         b = { ...b, ...readNiAVObject(r), children: r.refs(), effects: r.refs(), billboardMode: r.u16() };
         break;
@@ -486,10 +489,22 @@ export function parseNifBuffer(arrayBuffer) {
         b = { ...b, value, data };
         break;
       }
-      case 'NiBoolInterpolator': {
+      case 'NiBoolInterpolator':
+      case 'NiBoolTimelineInterpolator': {
         const value = r.u8();
         const data = r.i32();
         b = { ...b, value, data };
+        break;
+      }
+      case 'NiPathInterpolator': {
+        const flags = r.u16();
+        const bankDir = r.i32();
+        const maxBankAngle = r.f32();
+        const smoothing = r.f32();
+        const followAxis = r.i16();
+        const pathData = r.i32();
+        const percentData = r.i32();
+        b = { ...b, flags, bankDir, maxBankAngle, smoothing, followAxis, pathData, percentData };
         break;
       }
       case 'NiPosData': {
@@ -522,11 +537,37 @@ export function parseNifBuffer(arrayBuffer) {
         break;
       }
       case 'NiDitherProperty':
+      case 'NiSpecularProperty':
         b = { ...b, ...readNiObjectNET(r), flags: r.u16() };
         break;
+      case 'NiVisController':
       case 'NiAlphaController':
         b = { ...b, ...readNiTimeController(r), interpolator: r.i32() };
         break;
+      case 'NiFlipController':
+        b = { ...b, ...readNiTimeController(r), interpolator: r.i32(), texSlot: r.u32(), sources: r.refs() };
+        break;
+      case 'NiGeomMorpherController': {
+        const tc = readNiTimeController(r);
+        const morphFlags = r.u16();
+        const data = r.i32();
+        const alwaysUpdate = r.u8();
+        const interpolators = r.refs();
+        b = { ...b, ...tc, morphFlags, data, alwaysUpdate, interpolators };
+        break;
+      }
+      case 'NiMorphData': {
+        const numMorphs = r.u32();
+        const numVertices = r.u32();
+        const relativeTargets = r.u8();
+        for (let m = 0; m < numMorphs; m++) {
+          r.str(); // frameName
+          r.f32(); // legacyWeight
+          r.skip(numVertices * 12);
+        }
+        b = { ...b, numMorphs, numVertices, relativeTargets };
+        break;
+      }
       case 'NiMaterialColorController':
         b = { ...b, ...readNiTimeController(r), interpolator: r.i32(), targetColor: r.u16() };
         break;
@@ -563,6 +604,23 @@ export function parseNifBuffer(arrayBuffer) {
       case 'NiPSysEmitterCtlr':
         b = { ...b, ...readNiTimeController(r), interpolator: r.i32(), modifierName: r.str(), visInterpolator: r.i32() };
         break;
+      case 'NiPSysModifierActiveCtlr':
+      case 'NiPSysEmitterInitialRadiusCtlr':
+      case 'NiPSysEmitterSpeedCtlr':
+      case 'NiPSysEmitterLifeSpanCtlr':
+      case 'NiPSysEmitterDeclinationCtlr':
+      case 'NiPSysEmitterPlanarAngleCtlr':
+      case 'NiPSysGravityStrengthCtlr':
+        b = { ...b, ...readNiTimeController(r), interpolator: r.i32(), modifierName: r.str() };
+        break;
+      case 'NiPSysDragModifier': {
+        const mod = readPSysModifier(r);
+        const parent = r.i32();
+        const dragAxis = r.vec3();
+        const percentage = r.f32(), range = r.f32(), rangeFalloff = r.f32();
+        b = { ...b, ...mod, parent, dragAxis, percentage, range, rangeFalloff };
+        break;
+      }
       case 'NiPSysPositionModifier':
         b = { ...b, ...readPSysModifier(r) };
         break;
@@ -611,6 +669,41 @@ export function parseNifBuffer(arrayBuffer) {
         b = { ...b, ...mod, speed, speedVar, declination, declVar, planar, planarVar, color, radius, radiusVar, life, lifeVar, emitterObj, width, height, depth };
         break;
       }
+      case 'NiPSysSphereEmitter': {
+        const mod = readPSysModifier(r);
+        const speed = r.f32(), speedVar = r.f32(), declination = r.f32(), declVar = r.f32(), planar = r.f32(), planarVar = r.f32();
+        const color = [r.f32(), r.f32(), r.f32(), r.f32()];
+        const radius = r.f32(), radiusVar = r.f32(), life = r.f32(), lifeVar = r.f32();
+        const emitterObj = r.i32();
+        const sphereRadius = r.f32();
+        const d = sphereRadius * 2;
+        b = { ...b, ...mod, speed, speedVar, declination, declVar, planar, planarVar, color, radius, radiusVar, life, lifeVar, emitterObj, sphereRadius, width: d, height: d, depth: d };
+        break;
+      }
+      case 'NiPSysCylinderEmitter': {
+        const mod = readPSysModifier(r);
+        const speed = r.f32(), speedVar = r.f32(), declination = r.f32(), declVar = r.f32(), planar = r.f32(), planarVar = r.f32();
+        const color = [r.f32(), r.f32(), r.f32(), r.f32()];
+        const radius = r.f32(), radiusVar = r.f32(), life = r.f32(), lifeVar = r.f32();
+        const emitterObj = r.i32();
+        const cylRadius = r.f32(), height = r.f32();
+        const d = cylRadius * 2;
+        b = { ...b, ...mod, speed, speedVar, declination, declVar, planar, planarVar, color, radius, radiusVar, life, lifeVar, emitterObj, cylRadius, width: d, height, depth: d };
+        break;
+      }
+      case 'NiPSysMeshEmitter': {
+        const mod = readPSysModifier(r);
+        const speed = r.f32(), speedVar = r.f32(), declination = r.f32(), declVar = r.f32(), planar = r.f32(), planarVar = r.f32();
+        const color = [r.f32(), r.f32(), r.f32(), r.f32()];
+        const radius = r.f32(), radiusVar = r.f32(), life = r.f32(), lifeVar = r.f32();
+        const emitterMeshes = r.refs();
+        const initialVelocityType = r.u32(), emissionType = r.u32(), emissionAxis = r.vec3();
+        b = { ...b, ...mod, speed, speedVar, declination, declVar, planar, planarVar, color, radius, radiusVar, life, lifeVar, emitterObj: -1, emitterMeshes, initialVelocityType, emissionType, emissionAxis, width: 1.5, height: 1.5, depth: 1.5 };
+        break;
+      }
+      case 'NiColorExtraData':
+        b = { ...b, name: r.str(), rgba: [r.f32(), r.f32(), r.f32(), r.f32()] };
+        break;
       case 'NiFloatExtraData':
         b = { ...b, name: r.str(), value: r.f32() };
         break;
@@ -1228,7 +1321,7 @@ export async function buildNifObject(nif, {
     for (const mi of b.modifiers || []) {
       const mod = nif.blocks[mi];
       if (!mod) continue;
-      if (mod.type === 'NiPSysBoxEmitter') boxEmit = mod;
+      if (mod.type === 'NiPSysBoxEmitter' || mod.type === 'NiPSysSphereEmitter' || mod.type === 'NiPSysCylinderEmitter' || mod.type === 'NiPSysMeshEmitter') boxEmit = mod;
       else if (mod.type === 'NiPSysGrowFadeModifier') growFade = mod;
       else if (mod.type === 'NiPSysColorModifier' && mod.data >= 0) colorMod = nif.blocks[mod.data];
       else if (mod.type === 'NiPSysMeshUpdateModifier') meshUpd = mod;

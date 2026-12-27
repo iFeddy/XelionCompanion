@@ -102,6 +102,48 @@ function findClientAsset(name, ext, { charFolder, genderChar, classGroup, isItem
   return null;
 }
 
+function findEffectAsset(name, ext = 'nif') {
+  if (!name) return null;
+  const baseName = /\.[a-z0-9]+$/i.test(name) ? name : `${name}.${ext}`;
+  for (const rootDir of ['reseffect', 'resitem']) {
+    const hit = resolveCaseInsensitive(CLIENT_DIR, [rootDir, baseName]);
+    if (hit) return `/api/res/${hit.relPath.split('/').map(encodeURIComponent).join('/')}`;
+  }
+  return null;
+}
+
+// Map Fiesta class + equipped weapon(s) to exact 1:1 .kf stance token across all 12 reschar/ folders
+function resolveWeaponStance(chrClassIdx, mainWeapon, offWeapon) {
+  const wt = Number(mainWeapon?.weaponType || offWeapon?.weaponType || 0);
+  if (chrClassIdx === 0) { // Fighter
+    if (wt === 4) return 'TwoHandAxe';
+    if (mainWeapon) return mainWeapon.twoHand ? 'Two' : 'One';
+    return 'Non';
+  }
+  if (chrClassIdx === 1) { // Cleric
+    return mainWeapon ? 'One' : 'Non';
+  }
+  if (chrClassIdx === 2) { // Archer (Bows have WT=2 in LeftHand Slot 10/11/42; Crossbows have WT=10 in RightHand Slot 12/13/43)
+    if (wt === 2) return 'Bow';
+    if (wt === 10) return 'Cbow';
+    if (offWeapon?.twoHand) return 'Bow';
+    if (mainWeapon) return 'Cbow';
+    return 'Non';
+  }
+  if (chrClassIdx === 3) { // Mage (Staff WT=3, Wand WT=11)
+    return mainWeapon ? 'TwoS' : 'Non';
+  }
+  if (chrClassIdx === 4) { // Joker (Dual Swords WT=17, Claws WT=18)
+    if (wt === 18) return '1Claw';
+    if (wt === 17) return '1DSword';
+    return mainWeapon ? '1Claw' : 'Non';
+  }
+  if (chrClassIdx === 5) { // Sentinel (Energy Blade WT=19)
+    return mainWeapon ? 'Blade' : 'Non';
+  }
+  return mainWeapon ? (mainWeapon.twoHand ? 'Two' : 'One') : 'Non';
+}
+
 function md5Hex(s) {
   return crypto.createHash('md5').update(String(s)).digest('hex');
 }
@@ -132,12 +174,14 @@ async function hydrateCharacter(row) {
   const hairCol = catalog.getHairColor(row.nHairColor ?? 0);
   const faceInfo = catalog.getFace(row.nFaceShape ?? 1, classId, gender);
 
-  // Load items from tItem: StorageType 8 (or 0 fallback) = Equipped, StorageType 9 = Inventory
+  // Load items from tItem + real +upgrade level from tItemOptions (iotUpgradeGrade = 0 in XelionCore item_attr.go)
   const [itemRows] = await pool.query(
-    `SELECT nItemKey, nStorageType, nStorage, nItemID, nFlags
-     FROM tItem
-     WHERE nOwner = ? AND nStorageType IN (0, 8, 9)
-     ORDER BY nStorageType, nStorage`,
+    `SELECT i.nItemKey, i.nStorageType, i.nStorage, i.nItemID, i.nFlags,
+            COALESCE(u.nOptionData, 0) AS nUpgrade
+     FROM tItem i
+     LEFT JOIN tItemOptions u ON u.nItemKey = i.nItemKey AND u.nOptionType = 0
+     WHERE i.nOwner = ? AND i.nStorageType IN (0, 8, 9)
+     ORDER BY i.nStorageType, i.nStorage`,
     [row.nCharNo],
   );
 
@@ -148,19 +192,24 @@ async function hydrateCharacter(row) {
     const meta = catalog.getItem(ir.nItemID);
     const setNo = gender === 0 ? (meta.fSetNo || meta.mSetNo) : (meta.mSetNo || meta.fSetNo);
     const slotNum = Number(ir.nStorage);
-    const isItemNifSlot = [2, 9, 10, 11, 12, 13, 18, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 38, 39, 40, 42, 43, 44].includes(slotNum);
+    const isItemNifSlot = [1, 2, 9, 10, 11, 12, 13, 18, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 38, 39, 40, 42, 43, 44].includes(slotNum);
+    const upgrade = Math.max(0, Number(ir.nUpgrade || 0));
 
     const enriched = {
-      itemKey: Number(ir.nItemKey),
+      itemKey: String(ir.nItemKey),
       itemId: Number(ir.nItemID),
       storageType: Number(ir.nStorageType),
       slot: slotNum,
       slotLabel: FIESTA_EQUIP_SLOTS[ir.nStorage]?.label || `Slot ${ir.nStorage}`,
       inxName: meta.inxName,
-      name: meta.name,
+      name: upgrade > 0 ? `${meta.name} +${upgrade}` : meta.name,
+      baseName: meta.name,
+      upgrade,
       equipSlot: meta.equipSlot,
+      weaponType: meta.weaponType || 0,
       equipType: meta.equipType,
       ivetIndex: meta.ivetIndex,
+      upEffect: meta.upEffect || 0,
       twoHand: meta.twoHand,
       demandLv: meta.demandLv,
       minAtk: meta.minAtk,
@@ -226,10 +275,19 @@ async function hydrateCharacter(row) {
     for (const s of slots) if (fiestaEquips[s]) return fiestaEquips[s];
     return null;
   };
+  const pickVisualSlot = (...slots) => {
+    for (const s of slots) if (fiestaEquips[s]?.linkNifUrl) return fiestaEquips[s];
+    return null;
+  };
 
-  const mainWeapon = pickSlot(43, 13, 12);
-  const offWeapon = pickSlot(44, 42, 29, 11, 10);
-  const stance = mainWeapon ? (mainWeapon.twoHand ? 'Two' : 'One') : 'Non';
+  const mainWeapon = pickVisualSlot(43, 13, 12);
+  const offWeapon = pickVisualSlot(44, 42, 29, 11, 10);
+  const classicMainWeapon = pickVisualSlot(13, 12);
+  const classicOffWeapon = pickVisualSlot(29, 11, 10);
+  const combatMainWeapon = fiestaEquips[12] || null;
+  const combatOffWeapon = fiestaEquips[10] || fiestaEquips[29] || null;
+
+  const stance = resolveWeaponStance(arch.chrClassIdx, mainWeapon, offWeapon);
   const kfmBase = `${arch.kfmPrefix}-${genderSuffix}`;
   const findKf = (...names) => {
     for (const n of names) {
@@ -239,15 +297,79 @@ async function hydrateCharacter(row) {
     return null;
   };
 
+  const buildWeaponPair = (rightEq, leftEq) => {
+    const makeWeaponEntry = (eq, combatEq, hideSideNode = null) => {
+      if (!eq?.linkNifUrl) return null;
+      const upLv = eq.upgrade > 0 ? eq.upgrade : (eq.upEffect > 0 ? (combatEq?.upgrade || 0) : 0);
+      const upDef = catalog.getUpgradeEffect(eq.upEffect, upLv);
+      return {
+        name: eq.name,
+        inxName: eq.inxName,
+        weaponType: eq.weaponType || 0,
+        nifUrl: eq.linkNifUrl,
+        texUrl: eq.textureUrl || null,
+        hideSideNode,
+        upgrade: upLv,
+        upgradeEffectUrl: upDef?.itemEffectNif ? findEffectAsset(upDef.itemEffectNif, 'nif') : null,
+        upgradeTexEffUrl: upDef?.texEffectNif ? findEffectAsset(upDef.texEffectNif, 'nif') : null,
+      };
+    };
+
+    // Dual-wield Joker weapons (WeaponType 17 = Dual Swords, 18 = Claws) attach a single item NIF
+    // simultaneously to Weapon ("Right" branch) and Shield ("Left" branch)!
+    const isDualWield = Boolean(rightEq && (rightEq.weaponType === 17 || rightEq.weaponType === 18));
+    if (isDualWield) {
+      return {
+        right: makeWeaponEntry(rightEq, combatMainWeapon, 'Left'),
+        left: makeWeaponEntry(rightEq, combatMainWeapon, 'Right'),
+      };
+    }
+
+    // Two-handed right-hand weapons suppress off-hand shields (Archer Bows WT=2 live in leftEq, so rightEq is null)
+    const allowOffHand = !rightEq?.twoHand;
+    return {
+      right: makeWeaponEntry(rightEq, combatMainWeapon, null),
+      left: allowOffHand ? makeWeaponEntry(leftEq, combatOffWeapon, null) : null,
+    };
+  };
+
+  const resolveItemDummies = (...eqList) => {
+    const attachments = [];
+    const seen = new Set();
+    for (const eq of eqList) {
+      if (!eq?.inxName) continue;
+      const dummies = catalog.getDummyAttachments(eq.inxName, gender);
+      for (const d of dummies) {
+        if (!d.boneName) continue;
+        const nifUrl = findClientAsset(d.nif, 'nif', ctx);
+        if (!nifUrl) continue;
+        const texUrl = d.tex ? findClientAsset(d.tex, 'dds', ctx) : null;
+        const dedupeKey = `${d.boneName}|${d.hideSideNode || ''}|${nifUrl}|${texUrl || ''}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        attachments.push({
+          boneName: d.boneName,
+          hideSideNode: d.hideSideNode || null,
+          dummyType: d.dummyType,
+          nifUrl,
+          texUrl,
+        });
+      }
+    }
+    return attachments;
+  };
+
+  const classicHeadEq = pickSlot(2, 1);
   const classicBodyEq = pickSlot(8, 7);
   const classicLegsEq = pickSlot(20, 19);
   const classicBootsEq = pickSlot(22, 21);
 
+  const vanityHeadEq = pickSlot(31, 2, 1);
   const vanityBodyEq = pickSlot(35, 8, 7);
   const vanityLegsEq = pickSlot(36, 20, 19);
   const vanityBootsEq = pickSlot(37, 22, 21);
 
-  const buildOutfitLayer = (bodyEq, legsEq, bootsEq) => {
+  const buildOutfitLayer = (headEq, bodyEq, legsEq, bootsEq) => {
     // ItemViewEquipTypeInfo.shn: IVET_Index 10 / 15 have CosArmor=1, CosPants=1, CosBoots=1 (full-body costume suit!)
     const bodyIvet = bodyEq ? catalog.getIvetInfo(bodyEq.ivetIndex) : null;
     const isFullSuit = Boolean(
@@ -260,6 +382,7 @@ async function hydrateCharacter(row) {
         body: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
         legs: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
         boots: { setNifUrl: bodyEq.setNifUrl, texUrl: bodyEq.textureUrl },
+        dummies: resolveItemDummies(headEq, bodyEq),
       };
     }
     return {
@@ -267,6 +390,7 @@ async function hydrateCharacter(row) {
       body: { setNifUrl: bodyEq?.setNifUrl || null, texUrl: bodyEq?.textureUrl || null },
       legs: { setNifUrl: legsEq?.setNifUrl || null, texUrl: legsEq?.textureUrl || null },
       boots: { setNifUrl: bootsEq?.setNifUrl || null, texUrl: bootsEq?.textureUrl || null },
+      dummies: resolveItemDummies(headEq, bodyEq, legsEq, bootsEq),
     };
   };
 
@@ -285,45 +409,39 @@ async function hydrateCharacter(row) {
 
   const effectOf = (eq) => {
     if (!eq?.inxName) return null;
-    const dummies = catalog.getDummyAttachments(eq.inxName, gender);
-    const attachments = [];
-    for (const d of dummies) {
-      if (!d.boneName) continue;
-      const nifUrl = findClientAsset(d.nif, 'nif', ctx);
-      if (!nifUrl) continue;
-      const texUrl = d.tex ? findClientAsset(d.tex, 'dds', ctx) : null;
-      attachments.push({ boneName: d.boneName, dummyType: d.dummyType, nifUrl, texUrl });
-    }
+    const attachments = resolveItemDummies(eq);
     if (!attachments.length && eq.linkNifUrl) {
-      attachments.push({ boneName: 'Chest', dummyType: 6, nifUrl: eq.linkNifUrl, texUrl: eq.textureUrl || null });
+      attachments.push({ boneName: 'Chest', hideSideNode: null, dummyType: 6, nifUrl: eq.linkNifUrl, texUrl: eq.textureUrl || null });
     }
     return attachments.length ? { name: eq.name, inxName: eq.inxName, attachments } : null;
   };
 
-  const vanityOutfit = buildOutfitLayer(vanityBodyEq, vanityLegsEq, vanityBootsEq);
-  const classicOutfit = buildOutfitLayer(classicBodyEq, classicLegsEq, classicBootsEq);
+  const vanityOutfit = buildOutfitLayer(vanityHeadEq, vanityBodyEq, vanityLegsEq, vanityBootsEq);
+  const classicOutfit = buildOutfitLayer(classicHeadEq, classicBodyEq, classicLegsEq, classicBootsEq);
+  const vanityWeapons = buildWeaponPair(mainWeapon, offWeapon);
+  const classicWeapons = buildWeaponPair(classicMainWeapon, classicOffWeapon);
 
   const accessories = {
-    hat: accOf(pickSlot(31, 27, 2)),
-    eye: accOf(pickSlot(32, 26)),
-    mouth: accOf(pickSlot(33, 24)),
-    back: accOf(pickSlot(34, 9)),
-    tail: accOf(pickSlot(39, 18)),
+    hat: accOf(pickVisualSlot(31, 27, 2, 1)),
+    eye: accOf(pickVisualSlot(32, 26)),
+    mouth: accOf(pickVisualSlot(33, 24)),
+    back: accOf(pickVisualSlot(34, 9)),
+    tail: accOf(pickVisualSlot(39, 18)),
   };
 
   const classicAccessories = {
-    hat: accOf(pickSlot(27, 2)),
-    eye: accOf(pickSlot(26)),
-    mouth: accOf(pickSlot(24)),
-    back: accOf(pickSlot(9)),
-    tail: accOf(pickSlot(18)),
+    hat: accOf(pickVisualSlot(27, 2, 1)),
+    eye: accOf(pickVisualSlot(26)),
+    mouth: accOf(pickVisualSlot(24)),
+    back: accOf(pickVisualSlot(9)),
+    tail: accOf(pickVisualSlot(18)),
   };
 
   const minimon = {
-    vanityLeft: accOf(pickSlot(38, 25)),
-    vanityRight: accOf(pickSlot(40, 28)),
-    classicLeft: accOf(pickSlot(25)),
-    classicRight: accOf(pickSlot(28)),
+    vanityLeft: accOf(pickVisualSlot(38, 25)),
+    vanityRight: accOf(pickVisualSlot(40, 28)),
+    classicLeft: accOf(pickVisualSlot(25)),
+    classicRight: accOf(pickVisualSlot(28)),
   };
 
   const cosEffect = {
@@ -366,14 +484,40 @@ async function hydrateCharacter(row) {
     hasVanity: Boolean(
       fiestaEquips[31] || fiestaEquips[32] || fiestaEquips[33] || fiestaEquips[34]
       || fiestaEquips[35] || fiestaEquips[36] || fiestaEquips[37] || fiestaEquips[38]
-      || fiestaEquips[39] || fiestaEquips[40] || fiestaEquips[41],
+      || fiestaEquips[39] || fiestaEquips[40] || fiestaEquips[41]
+      || fiestaEquips[42] || fiestaEquips[43] || fiestaEquips[44],
     ),
-    rightHand: mainWeapon?.linkNifUrl || null,
-    leftHand: offWeapon?.linkNifUrl || null,
+    stance,
+    weapons: {
+      vanity: vanityWeapons,
+      classic: classicWeapons,
+    },
+    rightHand: vanityWeapons.right?.nifUrl || null,
+    leftHand: vanityWeapons.left?.nifUrl || null,
     anims: {
-      idle: findKf(`${kfmBase}_Bip01_NorStd_${stance}`, `${kfmBase}_Bip01_NorStd_One`, `${kfmBase}_Bip01_NorStd_Non`),
-      run: findKf(`${kfmBase}_Bip01_Run_${stance}`, `${kfmBase}_Bip01_Run_Non`, `${kfmBase}_Bip01_Run_One`),
-      walk: findKf(`${kfmBase}_Bip01_Walk_${stance}`, `${kfmBase}_Bip01_Walk_One`, `${kfmBase}_Bip01_Walk_Non`),
+      idle: findKf(
+        `${kfmBase}_Bip01_NorStd_${stance}`,
+        `${kfmBase}_NorStd_${stance}_Bip01_NorStd_${stance}`,
+        `${kfmBase}_Bip01_NorStd`,
+        `${kfmBase}_Bip01_NorStd_One`,
+        `${kfmBase}_Bip01_NorStd_Non`,
+        `${kfmBase}_NorStd_Non_Bip01_NorStd_Non`,
+      ),
+      run: findKf(
+        `${kfmBase}_Bip01_Run_${stance}`,
+        `${kfmBase}_Run_${stance}_Bip01_Run_${stance}`,
+        `${kfmBase}_Bip01_Run_Non`,
+        `${kfmBase}_Run_Non_Bip01_Run_Non`,
+        `${kfmBase}_Bip01_Run_One`,
+      ),
+      walk: findKf(
+        `${kfmBase}_Bip01_Walk_${stance}`,
+        `${kfmBase}_Walk_${stance}_Bip01_Walk_${stance}`,
+        `${kfmBase}_Bip01_Walk_Non`,
+        `${kfmBase}_Walk_Non_Bip01_Walk_Non`,
+        `${kfmBase}_Bip01_Walk_One`,
+        `${kfmBase}_Bip01_Walk`,
+      ),
       sit: findKf(`${kfmBase}_Bip01_Emotion_ActSitKeep`, `${kfmBase}_Bip01_Emotion_ActSit`, `${kfmBase}_Bip01_Sit`),
       jumpStandStart: findKf(`${kfmBase}_Bip01_JumpStand_JumpStart`),
       jumpRunStart: findKf(`${kfmBase}_Bip01_JumpRun_JumpStart`, `${kfmBase}_Bip01_JumpStand_JumpStart`),
@@ -408,7 +552,7 @@ async function hydrateCharacter(row) {
 }
 
 // Raw Fiesta Online client asset serving (ZERO converters!)
-const ALLOWED_RES_ROOTS = new Set(['reschar', 'resitem', 'resmenu', 'ressystem']);
+const ALLOWED_RES_ROOTS = new Set(['reschar', 'resitem', 'resmenu', 'ressystem', 'reseffect']);
 app.get(/^\/api\/res\/(.+)$/, (req, res) => {
   const rawRel = decodeURIComponent(req.params[0] || '');
   const parts = rawRel.split('/').filter(Boolean);
