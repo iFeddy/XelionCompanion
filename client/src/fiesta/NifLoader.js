@@ -749,27 +749,33 @@ function evalNifQuatKeyGroup(rk, t, out) {
   return false;
 }
 
-function wrapCtrlTime(ctrl, elapsed) {
+function wrapCtrlTime(ctrl, elapsed, particleLife = 0) {
   const start = Number.isFinite(ctrl.start) ? ctrl.start : 0;
   const stop = Number.isFinite(ctrl.stop) ? ctrl.stop : start;
   const span = stop - start;
   if (span <= 1e-4) return start;
-  const t = elapsed * (ctrl.freq || 1) + (ctrl.phase || 0);
+  // For NiMeshParticleSystem instances, local time is the particle's age [0..particleLife),
+  // which respawns at 0 on every particle rebirth even when ctrl has CYCLE_CLAMP (0x0c)!
+  const localElapsed = particleLife > 0
+    ? (((elapsed % particleLife) + particleLife) % particleLife)
+    : elapsed;
+  const t = localElapsed * (ctrl.freq || 1) + (ctrl.phase || 0);
   // cycleType bits (flags >> 1) & 3: 0 = LOOP, 1 = REVERSE, 2 = CLAMP
   const cycle = ((ctrl.flags || 0) >> 1) & 3;
   if (cycle === 2) return Math.max(start, Math.min(stop, start + t));
   return start + (((t % span) + span) % span);
 }
 
-function applyTextureClampMode(tex, clampMode = 3) {
+function applyTextureClampMode(tex, clampMode = 3, rawSrgb = false) {
   if (!tex) return null;
   // Gamebryo TexClampMode: 0 = CLAMP_S_CLAMP_T, 1 = CLAMP_S_WRAP_T, 2 = WRAP_S_CLAMP_T, 3 = WRAP_S_WRAP_T
   const wantS = (clampMode === 2 || clampMode === 3) ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
   const wantT = (clampMode === 1 || clampMode === 3) ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-  if (tex.wrapS === wantS && tex.wrapT === wantT) return tex;
+  const wantSpace = rawSrgb ? THREE.NoColorSpace : tex.colorSpace;
+  if (tex.wrapS === wantS && tex.wrapT === wantT && tex.colorSpace === wantSpace) return tex;
   const cloned = tex.clone();
   cloned.image = tex.image;
-  cloned.colorSpace = tex.colorSpace;
+  cloned.colorSpace = wantSpace;
   cloned.flipY = tex.flipY;
   cloned.wrapS = wantS;
   cloned.wrapT = wantT;
@@ -799,11 +805,17 @@ function getWhite1x1() {
   return _white1x1;
 }
 
-// Exact Gamebryo NiD3DDefaultShader 3-stage VFX material:
-//   Stage 0 (BaseMap, slot 0):   MODULATE with emissive/diffuse & opacity
-//   Stage 1 (DarkMap, slot 1):   D3DTOP_MODULATE   (rgb *= t1.rgb, a *= t1.a)
-//   Stage 2 (DetailMap, slot 2): D3DTOP_MODULATE2X (rgb *= t2.rgb * 2.0, a *= t2.a)
-// With independent per-slot NiTextureTransform (center, scale, wRotate, translate) & clampMode!
+let _unitQuadGeo = null;
+function getUnitQuadGeo() {
+  if (!_unitQuadGeo) _unitQuadGeo = new THREE.PlaneGeometry(1, 1);
+  return _unitQuadGeo;
+}
+
+// Exact Fiesta.bin.asm (NiD3DDefaultShader::ConstructPipeline @ 0x8db200..0x8db3df) 3-stage D3D9 VFX shader:
+//   - Textures sampled in raw D3D9 sRGB (NoColorSpace, D3DSAMP_SRGBTEXTURE = FALSE)
+//   - BaseMap   (slot 0): ColorOp = D3DTOP_MODULATE,   AlphaOp = D3DTOP_MODULATE   (a = uOpacity * t0.a)
+//   - DarkMap   (slot 1): ColorOp = D3DTOP_MODULATE,   AlphaOp = D3DTOP_SELECTARG2 (DOES NOT multiply t1.a!)
+//   - DetailMap (slot 2): ColorOp = D3DTOP_MODULATE2X, AlphaOp = CURRENT           (DOES NOT multiply t2.a!)
 function createGamebryoMultiStageVfxMaterial({
   color,
   opacity,
@@ -857,27 +869,26 @@ function createGamebryoMultiStageVfxMaterial({
       }
 
       void main() {
-        vec3 rgb = uColor;
+        vec3 srgb = uColor;
         float a = uOpacity;
 
         if (uHas0 > 0.5) {
           vec4 t0 = texture2D(uMap0, xformUv(vUv, uTr0, uSc0, uCt0, uRt0));
-          rgb *= t0.rgb;
+          srgb *= t0.rgb;
           a *= t0.a;
         }
         if (uHas1 > 0.5) {
           vec4 t1 = texture2D(uMap1, xformUv(vUv, uTr1, uSc1, uCt1, uRt1));
-          rgb *= t1.rgb;
-          a *= t1.a;
+          srgb *= t1.rgb;
         }
         if (uHas2 > 0.5) {
           vec4 t2 = texture2D(uMap2, xformUv(vUv, uTr2, uSc2, uCt2, uRt2));
-          rgb *= t2.rgb * 2.0;
-          a *= t2.a;
+          srgb *= t2.rgb * 2.0;
         }
 
-        if (a <= 0.004) discard;
-        gl_FragColor = vec4(rgb, clamp(a, 0.0, 1.0));
+        if (a <= 0.003) discard;
+        vec3 lin = pow(max(srgb, vec3(0.0)), vec3(1.45));
+        gl_FragColor = vec4(lin, clamp(a, 0.0, 1.0));
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -890,6 +901,60 @@ function createGamebryoMultiStageVfxMaterial({
 
   mat.userData.vfxSlots = [s0, s1, s2];
   return mat;
+}
+
+// Camera-facing billboard particle material using raw D3D9 sRGB math (matches Fiesta.bin NiPSysData!)
+function createD3dParticleBillboardMaterial({ color, isAdditive }) {
+  const white = getWhite1x1();
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uMap: { value: white },
+      uHasMap: { value: 0 },
+      uColor: { value: color.clone() },
+      uOpacity: { value: 1.0 },
+      uRot: { value: 0.0 },
+    },
+    vertexShader: `
+      uniform float uRot;
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(uv.x, 1.0 - uv.y);
+        vec4 mvCenter = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        float sx = length(vec3(modelMatrix[0][0], modelMatrix[0][1], modelMatrix[0][2]));
+        float c = cos(uRot), s = sin(uRot);
+        vec2 rotPos = vec2(position.x * c - position.y * s, position.x * s + position.y * c);
+        mvCenter.xy += rotPos * sx;
+        gl_Position = projectionMatrix * mvCenter;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform float uHasMap;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      void main() {
+        vec4 t = uHasMap > 0.5 ? texture2D(uMap, vUv) : vec4(1.0);
+        vec3 srgb = uColor * t.rgb;
+        float a = uOpacity * t.a;
+        if (a <= 0.003) discard;
+        vec3 lin = pow(max(srgb, vec3(0.0)), vec3(1.45));
+        gl_FragColor = vec4(lin, clamp(a, 0.0, 1.0));
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: isAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
+  });
+}
+
+// Deterministic pseudo-random [0..1) for stable multi-particle seeding
+function detRand(seed) {
+  const x = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
 }
 
 /**
@@ -915,30 +980,31 @@ export async function buildNifObject(nif, {
   const eyeBlinkObjs = [];
   const billboards = [];
   const updaters = [];
+  const psysUpdaters = [];
   const pendingSkins = [];
   const texLoads = [];
 
   const embeddedTexCache = new Map();
   const keepSet = keepEmbeddedNames ? new Set(keepEmbeddedNames.map((s) => s.toLowerCase())) : null;
 
-  function resolveSourceTexture(srcTex, nextHint, clampMode, assignFn) {
+  function resolveSourceTexture(srcTex, nextHint, clampMode, assignFn, rawSrgb = false) {
     if (!srcTex) return;
     const texFileName = srcTex.fileName ? srcTex.fileName.replace(/\\/g, '/').split('/').pop() : '';
     const overrideUrl = resolveTexUrl ? resolveTexUrl(texFileName, nextHint, srcTex.useExternal ?? true) : null;
     if (overrideUrl) {
       texLoads.push(loadDdsTexture(overrideUrl).then((tex) => {
-        if (tex) assignFn(applyTextureClampMode(tex, clampMode));
+        if (tex) assignFn(applyTextureClampMode(tex, clampMode, rawSrgb));
       }));
     } else if (!srcTex.useExternal && srcTex.pixelData >= 0) {
       if (!embeddedTexCache.has(srcTex.pixelData)) {
         embeddedTexCache.set(srcTex.pixelData, decodeNiPixelData(nif.blocks[srcTex.pixelData]));
       }
       const tex = embeddedTexCache.get(srcTex.pixelData);
-      if (tex) assignFn(applyTextureClampMode(tex, clampMode));
+      if (tex) assignFn(applyTextureClampMode(tex, clampMode, rawSrgb));
     }
   }
 
-  function registerTransformControllers(ctrlIdx, targetObj, phaseOffset = 0) {
+  function registerTransformControllers(ctrlIdx, targetObj, phaseOffset = 0, particleLife = 0) {
     let cur = ctrlIdx;
     while (cur >= 0 && cur < nif.blocks.length) {
       const ctrl = nif.blocks[cur];
@@ -948,7 +1014,7 @@ export async function buildNifObject(nif, {
         const td = ip && ip.data >= 0 ? nif.blocks[ip.data] : null;
         if (td) {
           updaters.push((elapsed) => {
-            const t = wrapCtrlTime(ctrl, elapsed + phaseOffset);
+            const t = wrapCtrlTime(ctrl, elapsed + phaseOffset, particleLife);
             evalNifVec3KeyGroup(td.translations, t, targetObj.position);
             evalNifQuatKeyGroup(td.rotations, t, targetObj.quaternion);
             const sc = evalNifFloatKeyGroup(td.scales, t);
@@ -962,7 +1028,7 @@ export async function buildNifObject(nif, {
     }
   }
 
-  function registerMaterialControllers(matProp, texProp, mat, phaseOffset = 0) {
+  function registerMaterialControllers(matProp, texProp, mat, phaseOffset = 0, particleLife = 0) {
     const vfxSlots = mat.userData?.vfxSlots || null;
     let cur = matProp?.controller ?? -1;
     while (cur >= 0 && cur < nif.blocks.length) {
@@ -974,7 +1040,7 @@ export async function buildNifObject(nif, {
         if (fd?.floats?.keys?.length) {
           mat.transparent = true;
           updaters.push((elapsed) => {
-            const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
+            const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset, particleLife));
             if (v === null) return;
             const clamped = Math.max(0, Math.min(1, v));
             if (mat.uniforms?.uOpacity) mat.uniforms.uOpacity.value = clamped;
@@ -987,7 +1053,7 @@ export async function buildNifObject(nif, {
         if (pd?.translations?.keys?.length) {
           const tmpC = new THREE.Vector3();
           updaters.push((elapsed) => {
-            if (evalNifVec3KeyGroup(pd.translations, wrapCtrlTime(ctrl, elapsed + phaseOffset), tmpC)) {
+            if (evalNifVec3KeyGroup(pd.translations, wrapCtrlTime(ctrl, elapsed + phaseOffset, particleLife), tmpC)) {
               const col = mat.uniforms?.uColor ? mat.uniforms.uColor.value : mat.color;
               if (col) {
                 col.setRGB(
@@ -1017,7 +1083,7 @@ export async function buildNifObject(nif, {
             const st = vfxSlots[slotIdx];
             const rotUniform = mat.uniforms[`uRt${slotIdx}`];
             updaters.push((elapsed) => {
-              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
+              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset, particleLife));
               if (v === null) return;
               if (op === 0) st.trans.x = v;
               else if (op === 1) st.trans.y = v;
@@ -1028,7 +1094,7 @@ export async function buildNifObject(nif, {
           } else if (slotIdx === 0) {
             updaters.push((elapsed) => {
               if (!mat.map) return;
-              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset));
+              const v = evalNifFloatKeyGroup(fd.floats, wrapCtrlTime(ctrl, elapsed + phaseOffset, particleLife));
               if (v === null) return;
               if (op === 0) mat.map.offset.x = v;
               else if (op === 1) mat.map.offset.y = v;
@@ -1041,6 +1107,24 @@ export async function buildNifObject(nif, {
       }
       tcur = ctrl.next ?? -1;
     }
+  }
+
+  function getEmitterBirthRate(b) {
+    let cur = b.controller ?? -1;
+    while (cur >= 0 && cur < nif.blocks.length) {
+      const ctrl = nif.blocks[cur];
+      if (!ctrl) break;
+      if (ctrl.type === 'NiPSysEmitterCtlr' && ctrl.interpolator >= 0) {
+        const ip = nif.blocks[ctrl.interpolator];
+        if (ip && Number.isFinite(ip.value) && ip.value > 0 && Math.abs(ip.value) < 1e4) {
+          return ip.value;
+        }
+        const fd = ip && ip.data >= 0 ? nif.blocks[ip.data] : null;
+        if (fd?.floats?.keys?.length) return Math.max(1, fd.floats.keys[0].v);
+      }
+      cur = ctrl.next ?? -1;
+    }
+    return 6;
   }
 
   function buildParticleGroup(b, parentObj, nextHint) {
@@ -1067,6 +1151,8 @@ export async function buildNifObject(nif, {
     let growFade = null;
     let colorMod = null;
     let meshUpd = null;
+    let gravMod = null;
+    let rotMod = null;
     for (const mi of b.modifiers || []) {
       const mod = nif.blocks[mi];
       if (!mod) continue;
@@ -1074,10 +1160,15 @@ export async function buildNifObject(nif, {
       else if (mod.type === 'NiPSysGrowFadeModifier') growFade = mod;
       else if (mod.type === 'NiPSysColorModifier' && mod.data >= 0) colorMod = nif.blocks[mod.data];
       else if (mod.type === 'NiPSysMeshUpdateModifier') meshUpd = mod;
+      else if (mod.type === 'NiPSysGravityModifier') gravMod = mod;
+      else if (mod.type === 'NiPSysRotationModifier') rotMod = mod;
     }
 
-    // NiMeshParticleSystem (e.g. _C_Cos_Eff_Fire_WC.nif ground flame vortex rings & rising embers)
-    // Exact Gamebryo NiPSysMeshUpdateModifier rule: each mesh particle instance scales by boxEmit.radius!
+    const birthRate = getEmitterBirthRate(b);
+    const pd = b.data >= 0 ? nif.blocks[b.data] : null;
+    const maxCap = Math.max(4, Math.min(28, pd?.defaultPoolSize || pd?.numVertices || 24));
+
+    // 1. NiMeshParticleSystem (e.g. _C_Cos_Eff_Fire_WC.nif Object01 flame column, Plane05 wisps, Plane06 streaks, Cylinder02)
     if (b.type === 'NiMeshParticleSystem' && meshUpd?.meshes?.length) {
       const tplIdx = meshUpd.meshes[0];
       const holder = new THREE.Group();
@@ -1085,117 +1176,212 @@ export async function buildNifObject(nif, {
       applyNifTransform(holder, b);
       parentObj.add(holder);
 
-      const life = Math.max(0.4, boxEmit?.life || 1.33);
-      const pRadius = Math.max(0.05, boxEmit?.radius || 1.0);
+      const life = Math.max(0.35, boxEmit?.life || 1.33);
+      const baseRadius = Math.max(0.05, boxEmit?.radius || 1.0);
+      const radVar = boxEmit?.radiusVar || 0;
       const spd = boxEmit?.speed || 0;
+      const spdVar = boxEmit?.speedVar || 0;
       const hw = (boxEmit?.width || 0) * 0.5;
       const hh = (boxEmit?.height || 0) * 0.5;
-      const count = (hw > 4 || spd > 1) ? 5 : 2;
+      const hd = (boxEmit?.depth || 0) * 0.5;
+      const count = Math.max(2, Math.min(maxCap, Math.round(birthRate * life)));
 
       for (let k = 0; k < count; k++) {
+        const seed = b.index * 37 + k * 13;
         const phase = (k / count) * life;
-        const inst = buildNode(tplIdx, holder, nextHint, phase, true);
-        if (inst) {
-          inst.scale.multiplyScalar(pRadius);
-          if (hw > 0.5 || spd > 0.1) {
-            const angle = (k / count) * Math.PI * 2 + 0.7;
-            const rx = Math.cos(angle) * hw * 0.65;
-            const ry = Math.sin(angle) * hh * 0.65;
-            updaters.push((elapsed) => {
-              const age = (elapsed + phase) % life;
-              inst.position.set(rx, ry, spd * age);
-            });
-          }
+        // Pass particleLife = life so CLAMP controllers respawn infinitely every `life` seconds!
+        const inst = buildNode(tplIdx, holder, nextHint, phase, true, life);
+        if (!inst) continue;
+
+        const rScale = Math.max(0.1, baseRadius + (detRand(seed + 1) * 2 - 1) * radVar);
+        inst.scale.multiplyScalar(rScale);
+        if (rotMod) {
+          inst.rotation.z = detRand(seed + 2) * Math.PI * 2;
+        }
+        const rx = (detRand(seed + 3) * 2 - 1) * hw;
+        const ry = (detRand(seed + 4) * 2 - 1) * hh;
+        const rz = (detRand(seed + 5) * 2 - 1) * hd;
+        const pSpd = Math.max(0, spd + (detRand(seed + 6) * 2 - 1) * spdVar);
+
+        if (hw > 0.05 || hh > 0.05 || pSpd > 0.05) {
+          updaters.push((elapsed) => {
+            const age = ((elapsed + phase) % life + life) % life;
+            inst.position.set(rx, ry, rz + pSpd * age);
+          });
+        } else {
+          inst.position.set(rx, ry, rz);
         }
       }
       return holder;
     }
 
-    // Standard sprite NiParticleSystem (e.g. _C_Cos_Eff_Fire_C.nif fire trails & sparks)
-    const group = new THREE.Group();
-    group.name = b.name || `psys_${b.index}`;
+    // 2. Sprite/Quad NiParticleSystem (e.g. SuperSpray01 world-space spiral trail, SuperSpray08 fireball cluster, SuperSpray03 core flash)
+    const emitterMarker = new THREE.Group();
+    emitterMarker.name = `${b.name || 'psys'}_emitter`;
     const emitNode = (boxEmit && boxEmit.emitterObj >= 0) ? nif.blocks[boxEmit.emitterObj] : null;
-    if (emitNode && emitNode.translation && b.worldSpace) {
-      group.position.set(emitNode.translation[0], emitNode.translation[1], emitNode.translation[2]);
+    if (emitNode && emitNode.translation && emitNode.name !== parentObj.name) {
+      emitterMarker.position.set(emitNode.translation[0], emitNode.translation[1], emitNode.translation[2]);
     } else {
-      applyNifTransform(group, b);
+      applyNifTransform(emitterMarker, b);
     }
-    parentObj.add(group);
+    parentObj.add(emitterMarker);
+
+    const isWorldTrail = Boolean(b.worldSpace);
+    const container = isWorldTrail ? new THREE.Group() : emitterMarker;
+    if (isWorldTrail) {
+      container.name = `${b.name || 'psys'}_world_trail`;
+      root.add(container);
+    }
 
     const dstBlend = alphaProp ? ((alphaProp.flags >> 5) & 0x0f) : 0;
     const isAdditive = !alphaProp || dstBlend === 0;
     const eLum = Math.max(emissive[0], emissive[1], emissive[2]);
-    const baseColor = eLum > 0.1 ? new THREE.Color(emissive[0], emissive[1], emissive[2]) : new THREE.Color(diffuse[0], diffuse[1], diffuse[2]);
+    const baseColor = eLum > 0.1
+      ? new THREE.Color(emissive[0], emissive[1], emissive[2])
+      : new THREE.Color(diffuse[0], diffuse[1], diffuse[2]);
 
     const life = Math.max(0.25, boxEmit?.life || 0.9);
-    const radius = Math.max(1.2, boxEmit?.radius || 4.5);
+    const baseRadius = Math.max(1.0, boxEmit?.radius || 4.5);
+    const radVar = boxEmit?.radiusVar || 0;
     const speed = boxEmit?.speed || 0;
-    const hw = (boxEmit?.width || 0.5) * 0.5;
-    const hh = (boxEmit?.height || 0.5) * 0.5;
-    const growT = Math.max(0.05, growFade?.growTime || life * 0.18);
-    const fadeT = Math.max(0.08, growFade?.fadeTime || life * 0.35);
-    const count = 6;
+    const speedVar = boxEmit?.speedVar || 0;
+    const decl = boxEmit?.declination || 0;
+    const declVar = boxEmit?.declVar || 0;
+    const planar = boxEmit?.planar || 0;
+    const planarVar = boxEmit?.planarVar || 0;
+    const hw = (boxEmit?.width || 0.4) * 0.5;
+    const hh = (boxEmit?.height || 0.4) * 0.5;
+    const hd = (boxEmit?.depth || 0) * 0.5;
+    const growT = growFade ? Math.max(0, growFade.growTime) : life * 0.15;
+    const fadeT = growFade ? Math.max(0, growFade.fadeTime) : life * 0.35;
+    const gx = gravMod ? gravMod.gravityAxis[0] * gravMod.strength : 0;
+    const gy = gravMod ? gravMod.gravityAxis[1] * gravMod.strength : 0;
+    const gz = gravMod ? gravMod.gravityAxis[2] * gravMod.strength : 0;
 
-    const sprites = [];
+    const count = Math.max(4, Math.min(maxCap, Math.round(birthRate * life)));
+    const quadGeo = getUnitQuadGeo();
+    const particles = [];
+
     for (let k = 0; k < count; k++) {
-      const smat = new THREE.SpriteMaterial({
-        color: baseColor.clone(),
-        transparent: true,
-        opacity: 0.85,
-        depthWrite: false,
-        blending: isAdditive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      const seed = b.index * 53 + k * 19;
+      const pMat = createD3dParticleBillboardMaterial({ color: baseColor, isAdditive });
+      const pMesh = new THREE.Mesh(quadGeo, pMat);
+      pMesh.frustumCulled = false;
+
+      const th = decl + (detRand(seed + 1) * 2 - 1) * declVar;
+      const ph = planar + (detRand(seed + 2) * 2 - 1) * planarVar;
+      const sp = Math.max(0, speed + (detRand(seed + 3) * 2 - 1) * speedVar);
+      const sinTh = Math.sin(th);
+      const vx = sp * sinTh * Math.cos(ph);
+      const vy = sp * sinTh * Math.sin(ph);
+      const vz = sp * Math.cos(th);
+
+      const ox = (detRand(seed + 4) * 2 - 1) * hw;
+      const oy = (detRand(seed + 5) * 2 - 1) * hh;
+      const oz = (detRand(seed + 6) * 2 - 1) * hd;
+      const pRad = Math.max(0.8, baseRadius + (detRand(seed + 7) * 2 - 1) * radVar);
+      const rot0 = rotMod ? detRand(seed + 8) * Math.PI * 2 : 0;
+      const rotSpd = rotMod ? (detRand(seed + 9) * 2 - 1) * 2.4 : 0;
+
+      // NiPSysData stores radius (half-width), so quad diameter = 2 * pRad!
+      pMesh.scale.setScalar(pRad * 2.0);
+      container.add(pMesh);
+      particles.push({
+        mesh: pMesh,
+        mat: pMat,
+        phase: (k / count) * life,
+        prevAge: -1,
+        spawnPos: new THREE.Vector3(),
+        ox, oy, oz,
+        vx, vy, vz,
+        pRad,
+        rot0,
+        rotSpd,
       });
-      const sp = new THREE.Sprite(smat);
-      const seedA = (k / count) * Math.PI * 2;
-      const seedR = 0.35 + ((k * 7) % 5) * 0.15;
-      const ox = Math.cos(seedA) * hw * seedR;
-      const oy = Math.sin(seedA) * hh * seedR;
-      const vx = Math.cos(seedA) * speed * 0.28;
-      const vy = Math.sin(seedA) * speed * 0.28;
-      const vz = speed * 0.85;
-      sp.scale.set(radius * 1.8, radius * 1.8, 1);
-      group.add(sp);
-      sprites.push({ sp, smat, phase: (k / count) * life, ox, oy, vx, vy, vz });
     }
 
     resolveSourceTexture(srcTex, nextHint, clampMode, (tex) => {
-      for (const s of sprites) {
-        s.smat.map = tex;
-        s.smat.needsUpdate = true;
+      for (const p of particles) {
+        p.mat.uniforms.uMap.value = tex;
+        p.mat.uniforms.uHasMap.value = 1;
       }
-    });
+    }, true);
 
     const colorKeys = colorMod?.keys?.length ? colorMod.keys : null;
-    updaters.push((elapsed) => {
-      for (const s of sprites) {
-        const age = (elapsed + s.phase) % life;
-        s.sp.position.set(s.ox + s.vx * age, s.oy + s.vy * age, s.vz * age);
-        let alpha = 0.9;
-        if (age < growT) alpha *= age / growT;
-        if (age > life - fadeT) alpha *= Math.max(0, (life - age) / fadeT);
+    const emitWorldTmp = new THREE.Vector3();
+    const emitRootTmp = new THREE.Vector3();
+
+    psysUpdaters.push((elapsed) => {
+      if (isWorldTrail) {
+        emitterMarker.getWorldPosition(emitWorldTmp);
+        emitRootTmp.copy(emitWorldTmp);
+        root.worldToLocal(emitRootTmp);
+      }
+
+      for (const p of particles) {
+        const age = ((elapsed + p.phase) % life + life) % life;
+        if (isWorldTrail && (p.prevAge < 0 || age < p.prevAge)) {
+          p.spawnPos.copy(emitRootTmp);
+        }
+        p.prevAge = age;
+
+        const halfT2 = 0.5 * age * age;
+        p.mesh.position.set(
+          p.spawnPos.x + p.ox + p.vx * age + gx * halfT2,
+          p.spawnPos.y + p.oy + p.vy * age + gy * halfT2,
+          p.spawnPos.z + p.oz + p.vz * age + gz * halfT2,
+        );
+
+        let cr = baseColor.r;
+        let cg = baseColor.g;
+        let cb = baseColor.b;
+        let alpha = 1.0;
+
         if (colorKeys) {
+          const firstK = colorKeys[0];
           const lastK = colorKeys[colorKeys.length - 1];
-          for (let i = 0; i < colorKeys.length - 1; i++) {
-            if (age >= colorKeys[i].t && age <= colorKeys[i + 1].t) {
-              const f = (age - colorKeys[i].t) / Math.max(1e-5, colorKeys[i + 1].t - colorKeys[i].t);
-              const c0 = colorKeys[i].rgba;
-              const c1 = colorKeys[i + 1].rgba;
-              alpha *= c0[3] + (c1[3] - c0[3]) * f;
-              break;
+          // Normalize age over colorKeys range [0 .. lastK.t] (Gamebryo NiPSysColorModifier uses normalized 0..1 age!)
+          const normAge = (lastK.t <= 1.01 && life > 0.01) ? (age / life) : age;
+          if (normAge <= firstK.t) {
+            [cr, cg, cb, alpha] = firstK.rgba;
+          } else if (normAge >= lastK.t) {
+            [cr, cg, cb, alpha] = lastK.rgba;
+          } else {
+            for (let i = 0; i < colorKeys.length - 1; i++) {
+              if (normAge >= colorKeys[i].t && normAge <= colorKeys[i + 1].t) {
+                const f = (normAge - colorKeys[i].t) / Math.max(1e-5, colorKeys[i + 1].t - colorKeys[i].t);
+                const c0 = colorKeys[i].rgba;
+                const c1 = colorKeys[i + 1].rgba;
+                cr = c0[0] + (c1[0] - c0[0]) * f;
+                cg = c0[1] + (c1[1] - c0[1]) * f;
+                cb = c0[2] + (c1[2] - c0[2]) * f;
+                alpha = c0[3] + (c1[3] - c0[3]) * f;
+                break;
+              }
             }
           }
-          if (age >= lastK.t) alpha *= lastK.rgba[3];
         }
-        s.smat.opacity = Math.max(0, Math.min(1, alpha));
-        const pulse = radius * (1.35 + 0.45 * (age / life));
-        s.sp.scale.set(pulse, pulse, 1);
+
+        let sizeScale = 1.0;
+        if (growT > 1e-4 && age < growT) {
+          const g = age / growT;
+          sizeScale *= 0.35 + 0.65 * g;
+        }
+        if (fadeT > 1e-4 && age > life - fadeT && !colorKeys) {
+          alpha *= Math.max(0, (life - age) / fadeT);
+        }
+
+        p.mat.uniforms.uColor.value.setRGB(cr, cg, cb);
+        p.mat.uniforms.uOpacity.value = Math.max(0, Math.min(1, alpha));
+        p.mat.uniforms.uRot.value = p.rot0 + p.rotSpd * age;
+        p.mesh.scale.setScalar(p.pRad * 2.0 * sizeScale);
       }
     });
 
-    return group;
+    return emitterMarker;
   }
 
-  function buildNode(blockIdx, parentObj, partHint = '', phaseOffset = 0, ignoreAppCulled = false) {
+  function buildNode(blockIdx, parentObj, partHint = '', phaseOffset = 0, ignoreAppCulled = false, particleLife = 0) {
     if (blockIdx < 0 || blockIdx >= nif.blocks.length) return null;
     const b = nif.blocks[blockIdx];
     if (!b || !b.translation) return null;
@@ -1309,19 +1495,19 @@ export async function buildNifObject(nif, {
           resolveSourceTexture(nif.blocks[d0.source], nextHint, d0.clampMode ?? 3, (tex) => {
             mat.uniforms.uMap0.value = tex;
             mat.uniforms.uHas0.value = 1;
-          });
+          }, true);
         }
         if (d1 && d1.source >= 0) {
           resolveSourceTexture(nif.blocks[d1.source], nextHint, d1.clampMode ?? 3, (tex) => {
             mat.uniforms.uMap1.value = tex;
             mat.uniforms.uHas1.value = 1;
-          });
+          }, true);
         }
         if (d2 && d2.source >= 0) {
           resolveSourceTexture(nif.blocks[d2.source], nextHint, d2.clampMode ?? 3, (tex) => {
             mat.uniforms.uMap2.value = tex;
             mat.uniforms.uHas2.value = 1;
-          });
+          }, true);
         }
       } else {
         mat = new THREE.MeshStandardMaterial({
@@ -1342,7 +1528,7 @@ export async function buildNifObject(nif, {
         });
       }
 
-      registerMaterialControllers(matProp, texProp, mat, phaseOffset);
+      registerMaterialControllers(matProp, texProp, mat, phaseOffset, particleLife);
 
       if (b.skin >= 0) {
         const skinInst = nif.blocks[b.skin];
@@ -1397,7 +1583,7 @@ export async function buildNifObject(nif, {
       obj.userData.nifTexFile = texFileName;
       if (!obj.isSkinnedMesh) {
         applyNifTransform(obj, b);
-        if (b.controller >= 0) registerTransformControllers(b.controller, obj, phaseOffset);
+        if (b.controller >= 0) registerTransformControllers(b.controller, obj, phaseOffset, particleLife);
       }
       parentObj.add(obj);
       meshes.push(obj);
@@ -1417,7 +1603,7 @@ export async function buildNifObject(nif, {
       billboards.push(obj);
     }
     if (b.controller >= 0) {
-      registerTransformControllers(b.controller, obj, phaseOffset);
+      registerTransformControllers(b.controller, obj, phaseOffset, particleLife);
     }
     parentObj.add(obj);
     if (name && !boneByName[name]) boneByName[name] = obj;
@@ -1435,7 +1621,7 @@ export async function buildNifObject(nif, {
         }
         childIds = [b.children[bestIdx]];
       }
-      for (const ci of childIds) buildNode(ci, obj, nextHint, phaseOffset, ignoreAppCulled);
+      for (const ci of childIds) buildNode(ci, obj, nextHint, phaseOffset, ignoreAppCulled, particleLife);
     }
     return obj;
   }
@@ -1443,7 +1629,6 @@ export async function buildNifObject(nif, {
   for (const rIdx of nif.roots) buildNode(rIdx, root, '');
 
   // Bind every SkinnedMesh using exact NIF NiSkinData boneInverses + Identity bindMatrix!
-  // In Three.js AttachedBindMode: worldPos = bone.matrixWorld * boneInverse * Identity * v
   const targetBones = externalBones || boneByName;
   for (const { mesh, skinInst, skinData } of pendingSkins) {
     const bones = [];
@@ -1464,10 +1649,14 @@ export async function buildNifObject(nif, {
   }
 
   let elapsed = 0;
-  const hasAnim = updaters.length > 0 || billboards.length > 0;
+  const hasAnim = updaters.length > 0 || psysUpdaters.length > 0 || billboards.length > 0;
   const update = hasAnim ? (dt, camera = null) => {
     elapsed += dt;
     for (let i = 0; i < updaters.length; i++) updaters[i](elapsed);
+    if (psysUpdaters.length > 0) {
+      root.updateMatrixWorld(true);
+      for (let i = 0; i < psysUpdaters.length; i++) psysUpdaters[i](elapsed);
+    }
     if (camera && billboards.length > 0) {
       camera.getWorldPosition(_camWorld);
       for (let i = 0; i < billboards.length; i++) {
