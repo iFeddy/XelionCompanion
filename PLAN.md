@@ -75,5 +75,3 @@ XelionCompanion/
    - Crear `release.keystore` único (fuera de Git, con backup).
    - Publicar `version.json` + APK firmado desde `tools/`.
    - Implementar descarga del APK e instalación nativa con `FileProvider` y permiso `REQUEST_INSTALL_PACKAGES`.
-3. **Assets propios de Fiesta Online**:
-   - Convertir `.nif`/`.shn` a `.glb` optimizados (`gltfpack`) y servirlos con `manifest.json` + caché local para actualizar sin recompilar el APK.
