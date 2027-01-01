@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { G } from '../game/game.js';
 import { createRoom } from '../world/room.js';
+import { createFiestaMap } from '../fiesta/FiestaMapLoader.js';
 import { Input } from '../core/input.js';
 import { FollowCamera } from '../core/camera.js';
 import { Player } from '../entities/player.js';
@@ -26,6 +27,9 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
     const nx = (clientX / window.innerWidth) * 2 - 1;
     const ny = -(clientY / window.innerHeight) * 2 + 1;
     raycaster.setFromCamera(new THREE.Vector2(nx, ny), engine.camera);
+    if (room?.pickGround) {
+      return room.pickGround(raycaster, player ? player.pos.y : Infinity);
+    }
     if (!raycaster.ray.intersectPlane(groundPlane, hitPoint)) return null;
     const limit = room.halfSize - 0.5;
     if (Math.abs(hitPoint.x) > limit || Math.abs(hitPoint.z) > limit) return null;
@@ -35,13 +39,14 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
   function renderHud() {
     const realEquips = Object.values(player.fiestaEquips || {});
     const realInv = player.fiestaInventory || [];
+    const mapLabel = room?.isFiestaMap ? `${room.name} (${room.id})` : (player.map || 'Rou');
 
     uiRoot.innerHTML = `
       <div class="xc-room-hud">
         <div class="xc-room-top">
           <div class="xc-char-pill">
             <div class="xc-char-pill-name">${esc(player.name)}</div>
-            <div class="xc-char-pill-meta">Nv. ${player.level} · ${esc(player.className)} · ${esc(player.map || 'Rou')}</div>
+            <div class="xc-char-pill-meta">Nv. ${player.level} · ${esc(player.className)} · ${esc(mapLabel)}</div>
           </div>
 
           <div class="xc-room-actions">
@@ -189,26 +194,70 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
     });
   }
 
+  let disposed = false;
+
   return {
     renders3D: true,
 
     async mount(params = {}) {
+      disposed = false;
       const character = params.character || state.activeCharacter || state.characters[0];
       if (!character) {
         await router.go('characters');
         return;
       }
 
-      room = createRoom(engine);
+      const targetMapName = params.mapName || 'MHBasic';
+
+      uiRoot.innerHTML = `
+        <div class="xc-screen xc-loading">
+          <div class="xc-card xc-loading-box">
+            <div class="xc-brand-badge">XELION ONLINE</div>
+            <h2 class="xc-title" style="font-size:1.35rem;">Cargando ${esc(targetMapName)}…</h2>
+            <p class="xc-subtitle">Ensamblando terreno, props .nif y colisiones .shbd</p>
+          </div>
+        </div>
+      `;
+
+      let loadedWorld = null;
+      if (!services.api.isMock) {
+        try {
+          const mapData = await services.api.getMap(targetMapName);
+          loadedWorld = await createFiestaMap(engine, mapData, state.apiBaseUrl);
+        } catch (err) {
+          console.warn(`[roomScreen] No se pudo cargar el mapa '${targetMapName}', usando cuarto base:`, err);
+        }
+      }
+      if (disposed) {
+        if (loadedWorld) loadedWorld.dispose();
+        return;
+      }
+
+      room = loadedWorld || createRoom(engine);
       G.world = room;
       G.terrain = room.terrain;
       G.colliders = room.colliders;
       G.nav = room.nav;
 
+      const sc = engine.sun.shadow.camera;
+      const shadowSpan = room.isFiestaMap ? 22 : 12;
+      sc.left = -shadowSpan;
+      sc.right = shadowSpan;
+      sc.top = shadowSpan;
+      sc.bottom = -shadowSpan;
+      sc.far = room.isFiestaMap ? 90 : 60;
+      sc.updateProjectionMatrix();
+
       fx = new Effects(engine.scene);
       G.fx = fx;
 
       player = await Player.create(character, state.apiBaseUrl);
+      if (disposed) return;
+
+      if (room.spawn) {
+        player.pos.set(room.spawn.x || 0, room.spawn.y || 0, room.spawn.z || 0);
+        player.rotY = room.spawn.rotY || 0;
+      }
       player.attach(engine.scene);
       G.player = player;
 
@@ -216,12 +265,13 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
       G.input = input;
 
       cam = new FollowCamera(engine.camera, room.terrain);
-      cam.minDist = 3.2;
-      cam.maxDist = 11.5;
-      cam.dist = 6.8;
-      cam.targetDist = 6.8;
-      cam.pitch = 0.48;
+      cam.minDist = room.isFiestaMap ? 2.6 : 3.2;
+      cam.maxDist = room.isFiestaMap ? 24 : 11.5;
+      cam.dist = room.isFiestaMap ? 7.8 : 6.8;
+      cam.targetDist = cam.dist;
+      cam.pitch = 0.44;
       cam.yaw = Math.PI + 0.35;
+      cam.ceiling = room.ceilingAt || null;
       cam.snap(player.pos);
       G.cam = cam;
 
@@ -243,12 +293,14 @@ export function createRoomScreen({ engine, uiRoot, state, services, router }) {
 
       player.update(dt);
       cam.update(dt, player.pos, input);
+      if (room?.update) room.update(dt, engine.camera);
       engine.setShadowFocus(player.pos);
       fx.update(dt, engine.camera);
       input.endFrame();
     },
 
     unmount() {
+      disposed = true;
       if (input) input.dispose();
       if (player) player.detach(engine.scene);
       if (fx && fx.group) engine.scene.remove(fx.group);

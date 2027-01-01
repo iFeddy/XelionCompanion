@@ -552,7 +552,7 @@ async function hydrateCharacter(row) {
 }
 
 // Raw Fiesta Online client asset serving (ZERO converters!)
-const ALLOWED_RES_ROOTS = new Set(['reschar', 'resitem', 'resmenu', 'ressystem', 'reseffect']);
+const ALLOWED_RES_ROOTS = new Set(['reschar', 'resitem', 'resmenu', 'ressystem', 'reseffect', 'resmap']);
 app.get(/^\/api\/res\/(.+)$/, (req, res) => {
   const rawRel = decodeURIComponent(req.params[0] || '');
   const parts = rawRel.split('/').filter(Boolean);
@@ -563,6 +563,314 @@ app.get(/^\/api\/res\/(.+)$/, (req, res) => {
   if (!hit) return res.status(404).end();
   res.setHeader('Cache-Control', 'public, max-age=86400');
   return res.sendFile(hit.fullPath);
+});
+
+function toClientResUrl(rawPath) {
+  if (!rawPath) return null;
+  const cleaned = String(rawPath).trim().replace(/^["']|["']$/g, '').replace(/^[.\\/]+/, '').replace(/\\/g, '/');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (!parts.length) return null;
+  const hit = resolveCaseInsensitive(CLIENT_DIR, parts);
+  if (!hit) return null;
+  return {
+    url: `/api/res/${hit.relPath.split('/').map(encodeURIComponent).join('/')}`,
+    relPath: hit.relPath,
+    fullPath: hit.fullPath,
+  };
+}
+
+function findMapDirectory(folderName) {
+  const clean = String(folderName || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!clean) return null;
+  for (const bucket of ['MHField', 'field', 'IDField', 'KDField']) {
+    const dirHit = resolveCaseInsensitive(CLIENT_DIR, ['resmap', bucket, clean]);
+    if (!dirHit) continue;
+    const shmdHit = resolveCaseInsensitive(CLIENT_DIR, [...dirHit.relPath.split('/'), `${clean}.shmd`]);
+    if (shmdHit) return { dirHit, shmdHit };
+  }
+  return null;
+}
+
+function parseMapIni(iniText) {
+  const cleanVal = (s) => String(s || '').split('//')[0].trim().replace(/^["']|["']$/g, '');
+  const parseNum = (s, def = 0) => {
+    const n = parseFloat(String(s || '').replace(/f$/i, ''));
+    return Number.isFinite(n) ? n : def;
+  };
+
+  const out = {
+    heightFile: null,
+    vertexColorFile: null,
+    width: 257,
+    height: 257,
+    oneBlockWidth: 50,
+    oneBlockHeight: 50,
+    quadsWide: 64,
+    quadsHigh: 64,
+    layers: [],
+  };
+
+  let inLayer = false;
+  let curLayer = null;
+
+  for (const rawLine of iniText.split(/\r?\n/)) {
+    const line = rawLine.split('//')[0].trim();
+    if (!line) continue;
+    if (/^#Layer\b/i.test(line)) {
+      inLayer = true;
+      curLayer = {
+        name: '',
+        diffuseFile: null,
+        blendFile: null,
+        startX: 0,
+        startY: 0,
+        width: 257,
+        height: 257,
+        uvScaleDiffuse: 5,
+        uvScaleBlend: 1,
+      };
+      continue;
+    }
+    if (inLayer && line.startsWith('{')) continue;
+    if (inLayer && line.startsWith('}')) {
+      if (curLayer) out.layers.push(curLayer);
+      inLayer = false;
+      curLayer = null;
+      continue;
+    }
+
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = cleanVal(line.slice(colon + 1));
+
+    if (inLayer && curLayer) {
+      if (key === '#name') curLayer.name = val;
+      else if (key === '#diffusefilename') curLayer.diffuseFile = val;
+      else if (key === '#blendfilename') curLayer.blendFile = val;
+      else if (key === '#startpos_x') curLayer.startX = parseNum(val, 0);
+      else if (key === '#startpos_y') curLayer.startY = parseNum(val, 0);
+      else if (key === '#width') curLayer.width = parseNum(val, out.width);
+      else if (key === '#height') curLayer.height = parseNum(val, out.height);
+      else if (key === '#uvscalediffuse') curLayer.uvScaleDiffuse = parseNum(val, 5);
+      else if (key === '#uvscaleblend') curLayer.uvScaleBlend = parseNum(val, 1);
+    } else {
+      if (key === '#heightfilename') out.heightFile = val;
+      else if (key === '#vertexcolortexture') out.vertexColorFile = val;
+      else if (key === '#heightmap_width') out.width = Math.max(2, Math.round(parseNum(val, 257)));
+      else if (key === '#heightmap_height') out.height = Math.max(2, Math.round(parseNum(val, 257)));
+      else if (key === '#oneblockwidth') out.oneBlockWidth = parseNum(val, 50);
+      else if (key === '#oneblockheight') out.oneBlockHeight = parseNum(val, 50);
+      else if (key === '#quadswide') out.quadsWide = Math.round(parseNum(val, 64));
+      else if (key === '#quadshigh') out.quadsHigh = Math.round(parseNum(val, 64));
+    }
+  }
+
+  return out;
+}
+
+function parseMapShmd(shmdText) {
+  const lines = shmdText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const out = {
+    sky: [],
+    water: [],
+    groundObjects: [],
+    globalLight: [1, 1, 1],
+    fog: [0.6, 0.325, 0.663, 1.0],
+    backgroundColor: [0.322, 0.659, 1.0],
+    frustum: 5000,
+    props: [],
+  };
+
+  let i = 0;
+  if (lines[0] && /^shmd/i.test(lines[0])) i = 1;
+
+  const readPathList = (count) => {
+    const list = [];
+    for (let k = 0; k < count && i < lines.length; k++, i++) {
+      list.push(lines[i]);
+    }
+    return list;
+  };
+
+  while (i < lines.length) {
+    const line = lines[i++];
+    if (/^DataObjectLoadingEnd\b/i.test(line)) break;
+
+    const parts = line.split(/\s+/);
+    const head = parts[0];
+
+    if (head === 'Sky') {
+      out.sky.push(...readPathList(Number(parts[1] || 0)));
+    } else if (head === 'Water') {
+      out.water.push(...readPathList(Number(parts[1] || 0)));
+    } else if (head === 'GroundObject') {
+      out.groundObjects.push(...readPathList(Number(parts[1] || 0)));
+    } else if (head === 'GlobalLight') {
+      out.globalLight = parts.slice(1, 4).map(Number);
+    } else if (head === 'Fog') {
+      out.fog = parts.slice(1, 5).map(Number);
+    } else if (head === 'BackGroundColor') {
+      out.backgroundColor = parts.slice(1, 4).map(Number);
+    } else if (head === 'Frustum') {
+      out.frustum = Number(parts[1] || 5000);
+    } else if (/\.nif$/i.test(head) && parts.length >= 2) {
+      const count = Number(parts[1] || 0);
+      const instances = [];
+      for (let k = 0; k < count && i < lines.length; k++, i++) {
+        const nums = lines[i].split(/\s+/).map(Number);
+        if (nums.length >= 8 && nums.every(Number.isFinite)) {
+          instances.push(nums.slice(0, 8));
+        }
+      }
+      if (instances.length) {
+        out.props.push({ nifPath: head, instances });
+      }
+    }
+  }
+
+  return out;
+}
+
+// Case-insensitive external texture resolver for map NIFs (resmap/nifs/*, resmap/fieldTexture/*, map dir)
+app.get('/api/map-tex', (req, res) => {
+  const file = path.basename(String(req.query.file || '').replace(/\\/g, '/'));
+  if (!file) return res.status(400).end();
+  const dirParam = String(req.query.dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const mapDirParam = String(req.query.mapDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+
+  const searchDirs = [];
+  if (dirParam) searchDirs.push(dirParam.split('/').filter(Boolean));
+  if (mapDirParam) searchDirs.push(mapDirParam.split('/').filter(Boolean));
+  searchDirs.push(['resmap', 'fieldTexture']);
+  searchDirs.push(['resmap', 'nifs', 'Common']);
+
+  const stem = file.replace(/\.[a-z0-9]+$/i, '');
+  const exts = /\.[a-z0-9]+$/i.test(file) ? [file, `${stem}.dds`, `${stem}.bmp`, `${stem}.tga`] : [`${stem}.dds`, `${stem}.bmp`, `${stem}.tga`];
+
+  for (const dirParts of searchDirs) {
+    if (!dirParts.length || dirParts[0].toLowerCase() !== 'resmap') continue;
+    for (const candidateName of exts) {
+      const hit = resolveCaseInsensitive(CLIENT_DIR, [...dirParts, candidateName]);
+      if (hit) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.sendFile(hit.fullPath);
+      }
+    }
+  }
+  return res.status(404).end();
+});
+
+// Serve raw .shbd collision bitmask (client map folder first, then XelionCore/data/BlockInfo fallback)
+app.get('/api/map-shbd/:mapName', (req, res) => {
+  const rawName = String(req.params.mapName || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!rawName) return res.status(400).end();
+  const meta = catalog.getMap(rawName);
+  const folder = meta?.folderName || rawName;
+
+  const found = findMapDirectory(folder);
+  if (found) {
+    const clientShbd = resolveCaseInsensitive(CLIENT_DIR, [...found.dirHit.relPath.split('/'), `${folder}.shbd`]);
+    if (clientShbd) {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(clientShbd.fullPath);
+    }
+  }
+
+  const serverShbd = resolveCaseInsensitive(DATA_DIR, ['BlockInfo', `${folder}.shbd`])
+    || resolveCaseInsensitive(DATA_DIR, ['BlockInfo', `${rawName}.shbd`]);
+  if (serverShbd) {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(serverShbd.fullPath);
+  }
+  return res.status(404).end();
+});
+
+// Complete Fiesta map scene descriptor (.shmd + .ini + MapInfo.shn)
+app.get('/api/maps/:mapName', (req, res) => {
+  const rawName = String(req.params.mapName || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!rawName) return res.status(400).json({ error: 'Nombre de mapa inválido.' });
+
+  const meta = catalog.getMap(rawName);
+  const folder = meta?.folderName || rawName;
+  const found = findMapDirectory(folder);
+  if (!found) {
+    return res.status(404).json({ error: `Mapa '${rawName}' no encontrado en resmap/.` });
+  }
+
+  const mapDirParts = found.dirHit.relPath.split('/');
+  const shmdText = fs.readFileSync(found.shmdHit.fullPath, 'latin1');
+  const shmd = parseMapShmd(shmdText);
+
+  const iniHit = resolveCaseInsensitive(CLIENT_DIR, [...mapDirParts, `${folder}.ini`]);
+  let terrain = null;
+  if (iniHit) {
+    const ini = parseMapIni(fs.readFileSync(iniHit.fullPath, 'latin1'));
+    const htdRes = toClientResUrl(ini.heightFile);
+    const htdgRes = ini.heightFile ? toClientResUrl(`${ini.heightFile}G`) : null;
+    const vcolRes = toClientResUrl(ini.vertexColorFile);
+    terrain = {
+      width: ini.width,
+      height: ini.height,
+      oneBlockWidth: ini.oneBlockWidth,
+      oneBlockHeight: ini.oneBlockHeight,
+      quadsWide: ini.quadsWide,
+      quadsHigh: ini.quadsHigh,
+      htdUrl: htdRes?.url || null,
+      htdgUrl: htdgRes?.url || null,
+      vertexColorUrl: vcolRes?.url || null,
+      layers: ini.layers.map((l) => ({
+        name: l.name,
+        diffuseUrl: toClientResUrl(l.diffuseFile)?.url || null,
+        blendUrl: toClientResUrl(l.blendFile)?.url || null,
+        startX: l.startX,
+        startY: l.startY,
+        width: l.width,
+        height: l.height,
+        uvScaleDiffuse: l.uvScaleDiffuse,
+        uvScaleBlend: l.uvScaleBlend,
+      })).filter((l) => l.diffuseUrl),
+    };
+  }
+
+  const mapNifEntry = (rawNifPath) => {
+    const resolved = toClientResUrl(rawNifPath);
+    if (!resolved) return null;
+    const dirRel = resolved.relPath.split('/').slice(0, -1).join('/');
+    return { url: resolved.url, dirRel };
+  };
+
+  return res.json({
+    id: meta?.id ?? 0,
+    mapName: meta?.mapName || rawName,
+    name: meta?.name || rawName,
+    folderName: folder,
+    mapDirRel: found.dirHit.relPath,
+    regenX: meta?.regenX ?? 5658,
+    regenY: meta?.regenY ?? 4244,
+    inSide: Boolean(meta?.inSide),
+    sight: meta?.sight ?? 1600,
+    shbdUrl: `/api/map-shbd/${encodeURIComponent(meta?.mapName || rawName)}`,
+    lighting: {
+      globalLight: shmd.globalLight,
+      fog: shmd.fog,
+      backgroundColor: shmd.backgroundColor,
+      frustum: shmd.frustum,
+    },
+    terrain,
+    sky: shmd.sky.map(mapNifEntry).filter(Boolean),
+    water: shmd.water.map(mapNifEntry).filter(Boolean),
+    groundObjects: shmd.groundObjects.map(mapNifEntry).filter(Boolean),
+    props: shmd.props.map((p) => {
+      const resolved = mapNifEntry(p.nifPath);
+      if (!resolved) return null;
+      return {
+        url: resolved.url,
+        dirRel: resolved.dirRel,
+        instances: p.instances,
+      };
+    }).filter(Boolean),
+  });
 });
 
 // Live 32x32 Fiesta icon PNG slicer (from resmenu/Icon/*.dds)

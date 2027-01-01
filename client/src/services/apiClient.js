@@ -170,5 +170,9 @@ export function createApiClient(state) {
         body: JSON.stringify({ token, platform }),
       });
     },
+
+    async getMap(mapName = 'MHBasic') {
+      return request(`/api/maps/${encodeURIComponent(mapName)}`);
+    },
   };
 }

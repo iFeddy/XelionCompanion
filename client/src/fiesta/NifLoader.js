@@ -1162,7 +1162,11 @@ export async function buildNifObject(nif, {
       }));
     } else if (!srcTex.useExternal && srcTex.pixelData >= 0) {
       if (!embeddedTexCache.has(srcTex.pixelData)) {
-        embeddedTexCache.set(srcTex.pixelData, decodeNiPixelData(nif.blocks[srcTex.pixelData]));
+        const pdBlock = nif.blocks[srcTex.pixelData];
+        if (pdBlock && !pdBlock._cachedTex) {
+          pdBlock._cachedTex = decodeNiPixelData(pdBlock);
+        }
+        embeddedTexCache.set(srcTex.pixelData, pdBlock?._cachedTex || null);
       }
       const tex = embeddedTexCache.get(srcTex.pixelData);
       if (tex) assignFn(applyTextureClampMode(tex, clampMode, rawSrgb));

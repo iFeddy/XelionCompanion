@@ -211,15 +211,80 @@ export function createModulate2xTexture(srcTex, hexColor) {
   return out;
 }
 
+export function decodeBmpRgba(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const dv = new DataView(arrayBuffer);
+  if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
+    throw new Error('Invalid BMP magic');
+  }
+  const pixelOffset = dv.getUint32(10, true);
+  const dibHeaderSize = dv.getUint32(14, true);
+  const width = dv.getInt32(18, true);
+  const rawHeight = dv.getInt32(22, true);
+  const height = Math.abs(rawHeight);
+  const topDown = rawHeight < 0;
+  const bpp = dv.getUint16(28, true);
+
+  const rgba = new Uint8Array(width * height * 4);
+  if (bpp === 24 || bpp === 32) {
+    const bytesPerPx = bpp >> 3;
+    const stride = Math.ceil((width * bytesPerPx) / 4) * 4;
+    for (let fileRow = 0; fileRow < height; fileRow++) {
+      // Keep bottom-up fileRow 0 at y=0 so Fiesta terrain vertex (ix, iy) maps 1:1 to texel (ix, iy)
+      const dstY = topDown ? (height - 1 - fileRow) : fileRow;
+      const srcRowOff = pixelOffset + fileRow * stride;
+      for (let x = 0; x < width; x++) {
+        const s = srcRowOff + x * bytesPerPx;
+        const d = (dstY * width + x) * 4;
+        rgba[d] = bytes[s + 2] ?? 0;
+        rgba[d + 1] = bytes[s + 1] ?? 0;
+        rgba[d + 2] = bytes[s] ?? 0;
+        rgba[d + 3] = bytesPerPx === 4 ? (bytes[s + 3] ?? 255) : 255;
+      }
+    }
+  } else if (bpp === 8) {
+    const palOff = 14 + dibHeaderSize;
+    const stride = Math.ceil(width / 4) * 4;
+    for (let fileRow = 0; fileRow < height; fileRow++) {
+      const dstY = topDown ? (height - 1 - fileRow) : fileRow;
+      const srcRowOff = pixelOffset + fileRow * stride;
+      for (let x = 0; x < width; x++) {
+        const idx = bytes[srcRowOff + x] ?? 0;
+        const p = palOff + idx * 4;
+        const d = (dstY * width + x) * 4;
+        rgba[d] = bytes[p + 2] ?? idx;
+        rgba[d + 1] = bytes[p + 1] ?? idx;
+        rgba[d + 2] = bytes[p] ?? idx;
+        rgba[d + 3] = 255;
+      }
+    }
+  } else {
+    throw new Error(`Unsupported BMP bpp: ${bpp}`);
+  }
+
+  return { rgba, width, height };
+}
+
+export function decodeBmpBuffer(arrayBuffer) {
+  const { rgba, width, height } = decodeBmpRgba(arrayBuffer);
+  return makeDataTexture(rgba, width, height);
+}
+
 export function loadDdsTexture(url) {
   if (!url) return Promise.resolve(null);
   if (texCache.has(url)) return texCache.get(url);
   const p = fetch(url)
     .then((res) => {
-      if (!res.ok) throw new Error(`DDS HTTP ${res.status}: ${url}`);
+      if (!res.ok) throw new Error(`Tex HTTP ${res.status}: ${url}`);
       return res.arrayBuffer();
     })
-    .then((buf) => decodeDdsBuffer(buf))
+    .then((buf) => {
+      const u8 = new Uint8Array(buf);
+      if (u8.length >= 2 && u8[0] === 0x42 && u8[1] === 0x4d) {
+        return decodeBmpBuffer(buf);
+      }
+      return decodeDdsBuffer(buf);
+    })
     .catch((err) => {
       console.warn('[DdsDecoder]', err.message);
       texCache.delete(url);

@@ -207,7 +207,7 @@ export class Player {
     const r = G.colliders ? G.colliders.resolve(nx, nz, this.radius) : { x: nx, z: nz };
     this.pos.x = r.x;
     this.pos.z = r.z;
-    this.pos.y = G.terrain ? G.terrain.groundAt(r.x, r.z) : 0;
+    this.pos.y = G.terrain ? G.terrain.groundAt(r.x, r.z, this.pos.y) : 0;
   }
 
   update(dt) {
@@ -305,7 +305,7 @@ export class Player {
     this.anim.groundSpeed = spd;
     this.anim.moveDir = 1;
     this.anim.sitTarget = this.sitting ? 1 : 0;
-    this.anim.update(dt, G.cam?.camera || null);
+    this.anim.update(dt, G.cam?.cam || G.camera || null);
 
     // Subtle glow pulse for dual blades
     if (this._bladeMeshes.length) bladeTime.value = G.time;

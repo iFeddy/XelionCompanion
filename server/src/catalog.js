@@ -168,6 +168,7 @@ export function loadXelionCatalog(dataDir, clientDir) {
   const basicEquips = new Map();
   const ivetTypes = new Map();
   const viewDummies = new Map();
+  const maps = new Map();
   let upEffects = new Map();
 
   const resolveShnPath = (fileName) => {
@@ -224,6 +225,30 @@ export function loadXelionCatalog(dataDir, clientDir) {
     }
   } catch (err) {
     console.warn('[catalog] ItemViewEquipTypeInfo.shn error:', err.message);
+  }
+
+  try {
+    const mapPath = resolveShnPath('MapInfo.shn');
+    if (mapPath) {
+      const mapFile = readSHN(mapPath);
+      for (const r of mapFile.rows) {
+        const mapName = String(r.MapName || '').trim();
+        if (!mapName) continue;
+        const entry = {
+          id: Number(r.ID || 0),
+          mapName,
+          name: String(r.Name || mapName).trim(),
+          folderName: String(r.MapFolderName || mapName).trim(),
+          regenX: Number(r.RegenX || 5658),
+          regenY: Number(r.RegenY || 4244),
+          inSide: Number(r.InSide || 0),
+          sight: Number(r.Sight || 1600),
+        };
+        maps.set(mapName.toLowerCase(), entry);
+      }
+    }
+  } catch (err) {
+    console.warn('[catalog] MapInfo.shn error:', err.message);
   }
 
   try {
@@ -487,6 +512,13 @@ export function loadXelionCatalog(dataDir, clientDir) {
     },
     listHairColors() {
       return [...hairColors.values()];
+    },
+    getMap(mapName) {
+      const key = String(mapName || '').trim().toLowerCase();
+      return maps.get(key) || null;
+    },
+    listMaps() {
+      return [...maps.values()];
     },
   };
 }
